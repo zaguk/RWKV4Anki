@@ -8,8 +8,8 @@
     },
     ".github/workflows/release.yml": {
       "mode": "100644",
-      "sha256": "0470384e95d376631abee9219a9c758abb2244586c7d6af6c89b19280266ce99",
-      "size": 8787,
+      "sha256": "0ff20cfcd4646d6ed4f124a48737b47a36d044ba9b59438825967c0f685a67b6",
+      "size": 8449,
       "source_path": "release/public/release.yml"
     },
     ".gitignore": {
@@ -20,8 +20,8 @@
     },
     "README.md": {
       "mode": "100644",
-      "sha256": "184666cd52c87ccefff8d483d7595c853a047e4f69e4290b958a2991dd86a015",
-      "size": 12722,
+      "sha256": "f8d8afcf668b05b60a186e27e6e4e4fb2f949015f72261ea111ffb99856afd89",
+      "size": 12734,
       "source_path": "release/public/README.md"
     },
     "addon_src/__init__.py": {
@@ -981,6 +981,6 @@
   },
   "policy_sha256": "85a60b38c2d8c17a7a16ed853c907d01ddaa1a0f071e5c35b4dd45b7e5743c6e",
   "schema_version": 1,
-  "source_commit": "d9cfde29bc2c663c00d3ede9e171cdd65666992a",
+  "source_commit": "cca30bcc93c09fc5d954f10979a940a1e4a1e700",
   "source_repository": "rwkv4anki-private"
 }

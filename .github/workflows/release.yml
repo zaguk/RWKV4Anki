@@ -156,9 +156,9 @@ jobs:
             v2o is a new RWKV model generation trained for this project. New installations start on it. An existing installation keeps the generation it already uses; you can switch in Settings → Advanced → RWKV Generation, and Compare Generations there tests the generations on your own reviews.
 
             - **It predicts for the moment a review starts.** Anki records when you answered a card. v2o works out when the card was shown, as that time minus the answer time, and predicts recall for that moment. v1 was trained on the time of the answer.
-            - **More inputs.** v2o reads Anki's review log, card list and deck list directly and derives its inputs from them.
+            - **More inputs.** v2o uses additional information about each review.
             - **No forgetting curve.** v2o predicts recall at the time of a review only: RWKV Immediate, including Live Sessions. RWKV Forgetting Curve features and Behavior Lab still use v1.
-            - **More accurate.** v2o and v1 were compared on the last 1,000 users of the dataset, whom v2o was not trained on, with both predicting for the start of each review and counting only cards that had not been deleted. v2o scored 1.44% better overall and was the better model for 96.3% of those users. The gain comes from the new inputs and from training on more users.
+            - **More accurate.** v2o and v1 were compared on the last 1,000 users of the dataset, whom v2o was not trained on, with both predicting for the start of each review and counting only cards that had not been deleted. v2o's LogLoss was 1.44% lower overall, and v2o was the better model for 96.3% of those users. The gain comes from the new inputs and from training on more users.
 
             Each generation has its own checkpoint, so build one from RWKV → Manage Checkpoint the first time you use v2o. v2o cannot predict a card until that card has a learning review; a card imported together with its scheduling may have none, and is left out of Live Sessions until it is learned again.
 
@@ -174,10 +174,6 @@ jobs:
             - **Calibration Graph and UM+** can show interday reviews, same-day reviews, or both.
             - **Card Info** says when a card's reviews changed after predictions were loaded, instead of showing an outdated value.
             - **Settings** shows the installed RWKV4Anki version.
-
-            ## Known issue
-
-            In a collection into which a deck was imported together with its scheduling, a Live Session can show a card late if that card was already overdue when the collection was created. Every card is still shown and every answer is recorded. See the README for details.
 
             Every platform bundle includes the two v1 models, the two v2o weight sets and v5o-a, with the pinned RWKV-SRS v0.1.2 runtime; no separate download is needed in Anki. Download the .ankiaddon matching your operating system and CPU architecture, install it through Anki's Add-ons window, and restart Anki. Keep normal collection backups.
         run: >-

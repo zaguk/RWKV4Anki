@@ -103,8 +103,9 @@ own inputs from them. It predicts recall for the moment a review starts, which
 it works out as the time Anki recorded the answer minus the answer time; v1 was
 trained on the time of the answer. Compared with v1 on the last 1,000 users of
 the dataset, whom v2o was not trained on, with both predicting for the start of
-each review and counting only cards that had not been deleted, v2o scored 1.44%
-better overall and was the better model for 96.3% of those users. That result is
+each review and counting only cards that had not been deleted, v2o’s LogLoss
+was 1.44% lower overall and v2o was the better model for 96.3% of those users.
+That result is
 an aggregate and does not guarantee the same margin for every collection;
 **Compare Generations** in Advanced Settings tests the generations on your own
 reviews.
