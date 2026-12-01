@@ -9,7 +9,7 @@ from .modal_html import (
     ModalDisclosure,
     ModalField,
 )
-from .model_generation import model_generation_label
+from .model_generation import model_generation_choice_label, model_generation_label
 from .report_payload import chart_markup
 from .rwkv_modes import RetrievabilityMode, mode_spec
 from .svelte_ui import render_svelte_document
@@ -27,6 +27,7 @@ def render_calibration_dialog_html(
     review_interval_value: str,
     summary: CalibrationSummary | UmPlusSummary,
     summary_text: str,
+    include_interday: bool = True,
     show_small_buckets: bool = False,
     include_fsrs: bool = False,
     fsrs_summary: CalibrationSummary | None = None,
@@ -100,17 +101,6 @@ def render_calibration_dialog_html(
                 disabled=running,
                 initial_focus=focus_target == "review_interval_value",
             ),
-            ModalField(
-                name="include_sameday",
-                label="Same-day",
-                kind="checkbox",
-                checked=include_sameday,
-                tooltip="Include reviews repeated on the same day in the chart.",
-                disabled=running,
-                change_action="set-same-day",
-                change_serialize_form=True,
-                initial_focus=focus_target == "include_sameday",
-            ),
         )
     ]
     comparison_field = asdict(
@@ -122,7 +112,7 @@ def render_calibration_dialog_html(
             options=(
                 FieldOption("", "FSRS"),
                 *(
-                    FieldOption(value, f"RWKV {model_generation_label(value)}")
+                    FieldOption(value, f"RWKV {model_generation_choice_label(value)}")
                     for value in compatible_generations
                 ),
             ),
@@ -141,6 +131,26 @@ def render_calibration_dialog_html(
             initial_focus=focus_target == "comparison_generation",
         )
     )
+    day_fields = [
+        asdict(ModalField(
+            name=name,
+            label=label,
+            kind="checkbox",
+            checked=checked,
+            tooltip=tooltip,
+            disabled=running,
+            change_action=action,
+            change_serialize_form=True,
+            initial_focus=focus_target == name,
+        ))
+        for name, label, checked, tooltip, action in (
+            ("include_interday", "Interday", include_interday,
+             "Include reviews whose previous review was on an earlier Anki day.",
+             "set-interday"),
+            ("include_sameday", "Same-day", include_sameday,
+             "Include reviews repeated on the same Anki day.", "set-same-day"),
+        )
+    ]
     small_buckets_fields = []
     if um_plus:
         small_buckets_fields.append(asdict(
@@ -160,9 +170,9 @@ def render_calibration_dialog_html(
             )
         ))
     filter_groups = [
-        dict(cssClass="rwkv-comparison-review-filters", fields=filter_fields[:-1]),
+        dict(cssClass="rwkv-comparison-review-filters", fields=filter_fields),
         dict(cssClass="rwkv-comparison-filter-options",
-             fields=[comparison_field, filter_fields[-1], *small_buckets_fields]),
+             fields=[comparison_field, *day_fields, *small_buckets_fields]),
     ]
     fsrs_field = asdict(
         ModalField(
@@ -214,7 +224,10 @@ def render_calibration_dialog_html(
         "Calculate creates predictions when needed. After results exist, it normally "
         "applies the display filters without rerunning RWKV."
     )
-    if um_plus:
+    if not (include_interday or include_sameday):
+        summary_text = ""
+        graph_html = ""
+    elif um_plus:
         graph_html = render_um_plus_graph_fragment(
             summary,
             title=title,

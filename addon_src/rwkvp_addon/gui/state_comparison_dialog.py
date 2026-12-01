@@ -9,6 +9,7 @@ from ..anki_api import find_cards
 from ..dataset_export import load_review_data_from_collection
 from ..model_generation import (
     DEFAULT_MODEL_GENERATION,
+    model_generation_uses_v2o,
     model_generation_uses_v5o,
     normalize_model_generation,
 )
@@ -97,7 +98,7 @@ def _start_deleted_reviews_comparison(
             col,
             store,
             exclude_deleted_card_revlogs=False,
-            **({"model_generation": "v5o"} if model_generation_uses_v5o(model_generation) else {}),
+            **_generation_history_kwargs(model_generation),
         )
         current_rows, day_offset_adjustment = current_review_rows_from_included_history(
             all_data.rows,
@@ -195,7 +196,7 @@ def _start_models_comparison(
             col,
             store,
             exclude_deleted_card_revlogs=not include_deleted_reviews,
-            **({"model_generation": "v5o"} if model_generation_uses_v5o(model_generation) else {}),
+            **_generation_history_kwargs(model_generation),
         )
         reviewed_current_card_ids: set[int] = set()
         current_review_count = 0
@@ -305,7 +306,7 @@ def _confirm_comparison(
             + (
                 "On success, one checkpoint and Immediate evaluation cache per generation "
                 "will be saved, replacing that generation's previous checkpoint. "
-                "V1 curve features require a rebuild with curves enabled."
+                "v1 curve features require a rebuild with curves enabled."
                 if retain_generations else
                 "These states are disposable; no checkpoint will be changed."
             )
@@ -350,6 +351,15 @@ def show_generations_comparison(
                     model_generation="v5o",
                 ) if "v5o" in models else None
             )
+            # This comparison has one history policy, and the v2o loader applies
+            # it as v1's does (D22). Loading every row and leaving the policy to
+            # the plan would copy the whole history as row views.
+            v2o_data = (
+                load_review_data_from_collection(
+                    col, manager.store, exclude_deleted_card_revlogs=not include_deleted_reviews,
+                    model_generation="v2o",
+                ) if "v2o" in models else None
+            )
             reviewed_ids = _reviewed_card_ids(data.rows) & current_ids
             plan = generation_comparison_plan(
                 rows=data.rows, current_card_ids=reviewed_ids,
@@ -357,6 +367,7 @@ def show_generations_comparison(
                 include_deleted_reviews=include_deleted_reviews,
                 current_review_count=sum(int(row["card_id"]) in current_ids for row in data.rows),
                 process_many_mode=manager.process_many_mode, v5o_review_data=v5_data,
+                v2o_review_data=v2o_data, v2o_rows_follow_policy=True,
                 state_precision=state_precision,
             )
             progress.update(3, 3, "Generation comparison ready")
@@ -408,6 +419,15 @@ def _input_context_for_generation(
     model_generation: str,
 ) -> RuntimeInputContext | None:
     return input_context_for_generation(review_data, model_generation)
+
+
+def _generation_history_kwargs(model_generation: str) -> dict[str, str]:
+    """v2o and v5o load their own history shapes; v1 uses the default."""
+    if model_generation_uses_v5o(model_generation):
+        return {"model_generation": "v5o"}
+    if model_generation_uses_v2o(model_generation):
+        return {"model_generation": "v2o"}
+    return {}
 
 
 def _reviewed_card_ids(rows) -> frozenset[int]:

@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from typing import Any, Protocol
 
-from .model_generation import model_generation_uses_v5o
+from .model_generation import model_generation_uses_v2o, model_generation_uses_v5o
 from .runtime_inputs import RuntimeInputContext
 from .rwkv_performance_modes import (
     native_prediction_mode,
@@ -12,6 +12,7 @@ from .rwkv_performance_modes import (
 )
 from .rwkv_processing import runtime_prediction_row_input
 from .timestamp_context import timestamp_ms_from_seconds
+from .v2o_inputs import V2oInputContext, v2o_live_seed_row
 from .v5o_review_rows import V5oInputContext, v5o_live_candidate_input_row
 from .vendor_bootstrap import require_rwkv_live_candidate_seed
 
@@ -72,9 +73,11 @@ class LivePredictionBenchmarkSession:
         target_timestamp_seconds: float,
         target_day_offset: float,
         v5o_context: V5oInputContext | None = None,
+        v2o_context: V2oInputContext | None = None,
     ) -> None:
         self._native_session = native_session
         self._v5o_context = v5o_context
+        self._v2o_context = v2o_context
         self._rows_by_card_id = {int(row["card_id"]): dict(row) for row in rows}
         self._candidate_card_ids = tuple(self._rows_by_card_id)
         self._target_timestamp_seconds = float(target_timestamp_seconds)
@@ -83,7 +86,9 @@ class LivePredictionBenchmarkSession:
             int(rows[0]["rollover_phase_ms"]) if rows and "rollover_phase_ms" in rows[0] else None
         )
         self._initial_target_timestamp_ms = (
-            int(rows[0]["target_timestamp_ms"]) if self._rollover_phase_ms is not None else None
+            int(rows[0]["target_timestamp_ms"])
+            if self._rollover_phase_ms is not None or v2o_context is not None
+            else None
         )
         self._next_card_id = self._selected_card_id(getattr(native_session, "initial_result", None))
         self._last_answer_timestamp_by_card: dict[int, int | float] = {}
@@ -125,10 +130,13 @@ class LivePredictionBenchmarkSession:
             target_timestamp_ms if target_timestamp_ms is not None else target_timestamp
         )
         refresh_kwargs: dict[str, Any] = {}
-        if self._v5o_context is None:
+        if self._v5o_context is None and self._v2o_context is None:
             refresh_kwargs["target_day_offset"] = self._target_day_offset
         if self._rollover_phase_ms is not None:
             refresh_kwargs["rollover_phase_ms"] = self._rollover_phase_ms
+            refresh_kwargs["target_timestamp_ms"] = target_timestamp_ms
+        elif self._v2o_context is not None:
+            # v2o owns its rollover phase; the target is exact milliseconds.
             refresh_kwargs["target_timestamp_ms"] = target_timestamp_ms
         else:
             refresh_kwargs["target_timestamp_seconds"] = target_timestamp
@@ -174,6 +182,12 @@ class LivePredictionBenchmarkSession:
             if target_timestamp_ms is not None
             else int(target_timestamp * 1_000.0)
         )
+        if self._v2o_context is not None:
+            # A raw revlog row: a 1-second Good review of an available card.
+            return {
+                "id": review_timestamp_ms, "cid": int(card_id), "ease": 3, "time": 1_000,
+                "type": 1, "factor": 2500,
+            }
         if self._v5o_context is not None:
             return self._v5o_context.process_row(
                 {
@@ -251,6 +265,8 @@ def open_live_prediction_benchmark_session(
     generation = (
         "v5o"
         if isinstance(input_context, V5oInputContext)
+        else "v2o"
+        if isinstance(input_context, V2oInputContext)
         else getattr(
             runtime_session,
             "model_generation",
@@ -258,10 +274,18 @@ def open_live_prediction_benchmark_session(
         )
     )
     uses_v5o = model_generation_uses_v5o(generation)
+    uses_v2o = model_generation_uses_v2o(generation)
     if uses_v5o and not isinstance(input_context, V5oInputContext):
         input_context = getattr(runtime_session, "input_context", None)
         if not isinstance(input_context, V5oInputContext):
-            raise ValueError("V5 Live benchmarks require the retained-card input context")
+            raise ValueError("v5o Live benchmarks require the retained-card input context")
+    if uses_v2o and not isinstance(input_context, V2oInputContext):
+        input_context = getattr(runtime_session, "input_context", None)
+        if not isinstance(input_context, V2oInputContext):
+            raise ValueError("v2o Live benchmarks require the raw-collection input context")
+    if uses_v2o:
+        # v2o refuses cards without a retained answer (D10).
+        rows = [row for row in rows if input_context.prediction_available(row["card_id"])]
     materialized = tuple(
         dict(
             runtime_prediction_row_input(
@@ -271,7 +295,7 @@ def open_live_prediction_benchmark_session(
                 model_generation=generation,
             )
         )
-        if uses_v5o
+        if uses_v5o or uses_v2o
         else dict(row)
         for row in rows
     )
@@ -280,24 +304,31 @@ def open_live_prediction_benchmark_session(
     initial_target_timestamp_ms: int | None = None
     initial_rollover_phase_ms: int | None = None
     aligned_target_timestamp = float(target_timestamp_seconds)
+    if uses_v2o:
+        target_timestamps = {int(row["target_timestamp_ms"]) for row in materialized}
+        if len(target_timestamps) != 1:
+            raise ValueError("v2o live benchmark rows must share one exact target timestamp.")
+        initial_target_timestamp_ms = target_timestamps.pop()
+        aligned_target_timestamp = initial_target_timestamp_ms / 1_000.0
     if uses_v5o:
         target_timestamps = {int(row["target_timestamp_ms"]) for row in materialized}
         if len(target_timestamps) != 1:
-            raise ValueError("V5o live benchmark rows must share one exact target timestamp.")
+            raise ValueError("v5o live benchmark rows must share one exact target timestamp.")
         initial_target_timestamp_ms = target_timestamps.pop()
         if timestamp_ms_from_seconds(target_timestamp_seconds) != initial_target_timestamp_ms:
-            raise ValueError("V5o live benchmark rows do not match the requested target timestamp.")
+            raise ValueError("v5o live benchmark rows do not match the requested target timestamp.")
         rollover_phases = {int(row["rollover_phase_ms"]) for row in materialized}
         if len(rollover_phases) != 1:
-            raise ValueError("V5o live benchmark rows must share one rollover phase.")
+            raise ValueError("v5o live benchmark rows must share one rollover phase.")
         initial_rollover_phase_ms = rollover_phases.pop()
         aligned_target_timestamp = initial_target_timestamp_ms / 1_000.0
     normalized_limit = int(refresh_limit)
     if normalized_limit < 1 or normalized_limit > len(materialized):
         raise ValueError("Live benchmark refresh_limit must fit the candidate rows.")
 
-    target_day_offset = 0.0 if uses_v5o else float(materialized[0]["day_offset"])
-    if not uses_v5o and any(
+    exact = uses_v5o or uses_v2o
+    target_day_offset = 0.0 if exact else float(materialized[0]["day_offset"])
+    if not exact and any(
         float(row["day_offset"]) != target_day_offset for row in materialized[1:]
     ):
         raise ValueError("Live benchmark prediction rows must share one target day.")
@@ -308,6 +339,8 @@ def open_live_prediction_benchmark_session(
             row=(
                 v5o_live_candidate_input_row(row)
                 if uses_v5o
+                else v2o_live_seed_row(row)
+                if uses_v2o
                 else row
             ),
             target_retrievability=BENCHMARK_TARGET_RETRIEVABILITY,
@@ -348,9 +381,11 @@ def open_live_prediction_benchmark_session(
             "initial_rollover_phase_ms": initial_rollover_phase_ms,
         }
         if uses_v5o
+        else {"initial_target_timestamp_ms": initial_target_timestamp_ms}
+        if uses_v2o
         else {"initial_target_timestamp_seconds": aligned_target_timestamp}
     )
-    if not uses_v5o:
+    if not exact:
         target_kwargs["initial_target_day_offset"] = target_day_offset
     native_session = factory(
         seeds,
@@ -368,4 +403,5 @@ def open_live_prediction_benchmark_session(
         target_timestamp_seconds=aligned_target_timestamp,
         target_day_offset=target_day_offset,
         v5o_context=input_context if uses_v5o else None,
+        v2o_context=input_context if uses_v2o else None,
     )

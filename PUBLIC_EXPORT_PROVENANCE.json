@@ -8,8 +8,8 @@
     },
     ".github/workflows/release.yml": {
       "mode": "100644",
-      "sha256": "851af4cfc19d69ec57359f301e3a062e0dd5f24a46ff9c0365807d2f69833127",
-      "size": 6361,
+      "sha256": "0470384e95d376631abee9219a9c758abb2244586c7d6af6c89b19280266ce99",
+      "size": 8787,
       "source_path": "release/public/release.yml"
     },
     ".gitignore": {
@@ -20,8 +20,8 @@
     },
     "README.md": {
       "mode": "100644",
-      "sha256": "5d023e745aa7f2067c6ce20e469e8f7894c05b2cf064bcbeb69104b1854cebe1",
-      "size": 10886,
+      "sha256": "184666cd52c87ccefff8d483d7595c853a047e4f69e4290b958a2991dd86a015",
+      "size": 12722,
       "source_path": "release/public/README.md"
     },
     "addon_src/__init__.py": {
@@ -32,8 +32,8 @@
     },
     "addon_src/config.json": {
       "mode": "100644",
-      "sha256": "7eb48b90ee76e02d22f9b943dd9e271e8c1200dcaecf61f02651e95d48c521fa",
-      "size": 1243,
+      "sha256": "98449d9ce457418aeaf00fb858e7fbd0e80a12efe70958adba13b044acf45a2b",
+      "size": 1234,
       "source_path": "addon_src/config.json"
     },
     "addon_src/manifest.json": {
@@ -56,9 +56,15 @@
     },
     "addon_src/rwkvp_addon/addon_config.py": {
       "mode": "100644",
-      "sha256": "3adcc0e2bd7dddc2a14c485e65e7814b58584d584636d7815c3a725106d0f5dd",
-      "size": 27113,
+      "sha256": "5bfa289a647a4725ca5a5a181ee1bd88ea019d5d637d01c206e18ff82b47bbae",
+      "size": 33451,
       "source_path": "addon_src/rwkvp_addon/addon_config.py"
+    },
+    "addon_src/rwkvp_addon/addon_version.py": {
+      "mode": "100644",
+      "sha256": "1d934a5bd9acea005b8a71aaaf5d93642ffac121f88ecbcff70d332f6d05f408",
+      "size": 1547,
+      "source_path": "addon_src/rwkvp_addon/addon_version.py"
     },
     "addon_src/rwkvp_addon/analysis_workflow.py": {
       "mode": "100644",
@@ -68,8 +74,8 @@
     },
     "addon_src/rwkvp_addon/anki_api.py": {
       "mode": "100644",
-      "sha256": "ea4a93fc9bf8af775e202fdec56f87bb594a8646a70185c80ef4aea4547b7993",
-      "size": 28764,
+      "sha256": "6fd0f4dbe61e8657bc2c1ab54aa379fdaadca7d490d4c9b136efc4b8accc59a9",
+      "size": 29283,
       "source_path": "addon_src/rwkvp_addon/anki_api.py"
     },
     "addon_src/rwkvp_addon/behavior_lab.py": {
@@ -98,20 +104,20 @@
     },
     "addon_src/rwkvp_addon/browser_card_info_runtime.py": {
       "mode": "100644",
-      "sha256": "4550e46052576017e5ba6eeecfe412608b4bf3ca2089c8acd9fd276ce1325f8e",
-      "size": 3897,
+      "sha256": "e66dfdbc20ac3ef52cb6d6546e3c1303278e47b2a9874d2693baba61f95d2aaa",
+      "size": 5130,
       "source_path": "addon_src/rwkvp_addon/browser_card_info_runtime.py"
     },
     "addon_src/rwkvp_addon/calibration.py": {
       "mode": "100644",
-      "sha256": "fdf406039f729cfada4f44bb1e144b9e1d4adfe74a287c00c5bf54363226f67c",
-      "size": 10168,
+      "sha256": "f879940672e74a0b44b252fb47faf947404db3599fe8fd5f1393cf7e9ea91e0c",
+      "size": 10387,
       "source_path": "addon_src/rwkvp_addon/calibration.py"
     },
     "addon_src/rwkvp_addon/calibration_controller.py": {
       "mode": "100644",
-      "sha256": "3711cf837f1797d1b78563c1bf0f612d27a60e2ac16fa07180298db9302a7dde",
-      "size": 19867,
+      "sha256": "ffd66510d6abc607b03252d963e58ab63b6ccd2aed66a8dd8fd272f2b135af23",
+      "size": 20765,
       "source_path": "addon_src/rwkvp_addon/calibration_controller.py"
     },
     "addon_src/rwkvp_addon/calibration_graph.py": {
@@ -122,26 +128,26 @@
     },
     "addon_src/rwkvp_addon/calibration_html.py": {
       "mode": "100644",
-      "sha256": "b2cf9a26aef7a5c011ee364795a9f9ea50a2187fd162e71904a65e155441561d",
-      "size": 9944,
+      "sha256": "b4c61506a78ed12c48eeb9482f23d05181464942436c5cae081e20b5803502cd",
+      "size": 10381,
       "source_path": "addon_src/rwkvp_addon/calibration_html.py"
     },
     "addon_src/rwkvp_addon/card_info_retrievability.py": {
       "mode": "100644",
-      "sha256": "b3737c5330ccbae403ffd34ecd819c5ed3f910a9974ab14b32ca0eab6568d300",
-      "size": 16032,
+      "sha256": "744c14272e24f797caf0d3d512b4c9dd76ba799e393f4b6097d8911a3d73df43",
+      "size": 18497,
       "source_path": "addon_src/rwkvp_addon/card_info_retrievability.py"
     },
     "addon_src/rwkvp_addon/checkpoint_history.py": {
       "mode": "100644",
-      "sha256": "31e74a0f28e591c451cb322b12af98c4c3811fe8246ac98eb0c09c933d4e583c",
-      "size": 12381,
+      "sha256": "2c340ac0f25067af894ffb26e24465c417d408fdc6be00b3b3156e2f076c84b4",
+      "size": 14270,
       "source_path": "addon_src/rwkvp_addon/checkpoint_history.py"
     },
     "addon_src/rwkvp_addon/checkpoint_manager.py": {
       "mode": "100644",
-      "sha256": "5fe1e3bbf4828ac6c683f8dc4cf00017ba95dd04c10c25fa7d2cc84cb78ca5a7",
-      "size": 182831,
+      "sha256": "71550c855a393037252be5cc3a029bfe28cebaef4ff4eb4f4b2a34b7cdfeb32c",
+      "size": 211929,
       "source_path": "addon_src/rwkvp_addon/checkpoint_manager.py"
     },
     "addon_src/rwkvp_addon/checkpoint_progress.py": {
@@ -158,32 +164,32 @@
     },
     "addon_src/rwkvp_addon/compact_review_data.py": {
       "mode": "100644",
-      "sha256": "3ac00428b92c9fea53adc5aecc9b3d9c6128ed5acb436e451f30a993fe5f4daa",
-      "size": 33519,
+      "sha256": "ca251ea852d6baf0212b454a4fd23405d74146f0e495e9e53a00d8ede9fd59de",
+      "size": 35739,
       "source_path": "addon_src/rwkvp_addon/compact_review_data.py"
     },
     "addon_src/rwkvp_addon/compact_v5o_history.py": {
       "mode": "100644",
-      "sha256": "863725036f98288c378f0670e20301317db51972636f557c336e2c2584df4ad9",
-      "size": 6854,
+      "sha256": "03bd2b2f4ce90fdaede7ac3169fad52ecafb91d14fdfe7a3b3a0758d71872c65",
+      "size": 6860,
       "source_path": "addon_src/rwkvp_addon/compact_v5o_history.py"
     },
     "addon_src/rwkvp_addon/config_html.py": {
       "mode": "100644",
-      "sha256": "45562a1d02f59cefda8fe77541dfc885a3cd9c01ec31b693ceb6cf3567c7e837",
-      "size": 13986,
+      "sha256": "08a1633feb8b1115470f32674b90745f67f69a5b266aa3c720e22dc5ee393921",
+      "size": 15368,
       "source_path": "addon_src/rwkvp_addon/config_html.py"
     },
     "addon_src/rwkvp_addon/config_options.py": {
       "mode": "100644",
-      "sha256": "56cee399bd6f77e4ff1c08dbc896e4f982c6dfb23762954ec26ed462c3702b78",
-      "size": 23848,
+      "sha256": "7ecee7f01084cb7f8decb6aad92aa70c4437684e27844d09c082869b8446751b",
+      "size": 24255,
       "source_path": "addon_src/rwkvp_addon/config_options.py"
     },
     "addon_src/rwkvp_addon/constants.py": {
       "mode": "100644",
-      "sha256": "8f90594aa8efa42de06dfecd4788487393550ad2e7d91ff747b8e95828645691",
-      "size": 901,
+      "sha256": "cffd9c05d174a9d8be2b40cda96d4748481af34a6be3d48eaf84dd61fbd88ab9",
+      "size": 1459,
       "source_path": "addon_src/rwkvp_addon/constants.py"
     },
     "addon_src/rwkvp_addon/curve_reschedule.py": {
@@ -194,8 +200,8 @@
     },
     "addon_src/rwkvp_addon/dataset_export.py": {
       "mode": "100644",
-      "sha256": "33365c65f4e26664fe6406e5af8a4fbe72818929a4dc79429b259883a9b4abf1",
-      "size": 40394,
+      "sha256": "9cf92cf66702a87ee128ad145d3979630e213d065e042fb897dfc40ad3c991a7",
+      "size": 43431,
       "source_path": "addon_src/rwkvp_addon/dataset_export.py"
     },
     "addon_src/rwkvp_addon/evaluate_controller.py": {
@@ -206,14 +212,14 @@
     },
     "addon_src/rwkvp_addon/evaluate_html.py": {
       "mode": "100644",
-      "sha256": "cb39ca8eef7525efea92654c7f8c2ddb28b4ac4b6546d59de8d5dc77bd3dcdb8",
-      "size": 10735,
+      "sha256": "a55844898f12ba0801a014eaa4b29bfba38366dc4be232699a1c40277297aec2",
+      "size": 10773,
       "source_path": "addon_src/rwkvp_addon/evaluate_html.py"
     },
     "addon_src/rwkvp_addon/evaluation_comparison.py": {
       "mode": "100644",
-      "sha256": "1b23d9927f91a3f4d35f060a86acdf9184c896d4b0352a83e12ba496ebae92b9",
-      "size": 17382,
+      "sha256": "e1e0ee047848b9e935a170b7bd9af864af78ecb97727e575e70e2a1fbab72eae",
+      "size": 17383,
       "source_path": "addon_src/rwkvp_addon/evaluation_comparison.py"
     },
     "addon_src/rwkvp_addon/evaluation_date_range.py": {
@@ -236,8 +242,8 @@
     },
     "addon_src/rwkvp_addon/filtered_deck.py": {
       "mode": "100644",
-      "sha256": "fa176f74641decf2da780e923256e784d86dbf194db369ad2f7c9aa858cc737a",
-      "size": 12895,
+      "sha256": "f5f0fd88912449882e7228d4f70746efb7ef2f4ebf71bb21cb1a0a398d4715e1",
+      "size": 15690,
       "source_path": "addon_src/rwkvp_addon/filtered_deck.py"
     },
     "addon_src/rwkvp_addon/filtered_deck_predictors.py": {
@@ -260,14 +266,14 @@
     },
     "addon_src/rwkvp_addon/frontend/manifest.json": {
       "mode": "100644",
-      "sha256": "109f60fd0f78f440332972345f90398a4f865ca74688537ab424e56afe53e622",
+      "sha256": "b16be46f530e7bfafd0c5a90d53e270bcc2f14d7d206237df65b76c0415493b7",
       "size": 421,
       "source_path": "addon_src/rwkvp_addon/frontend/manifest.json"
     },
     "addon_src/rwkvp_addon/frontend/ui.js": {
       "mode": "100644",
-      "sha256": "63aac55bca36c3356435d878fc4ca4649446a9b35838750a61f3a42737a562f5",
-      "size": 222985,
+      "sha256": "aee369352f087e6ba8a4196a0fe1d942a836010ab754c41796cd35991b9d382d",
+      "size": 225642,
       "source_path": "addon_src/rwkvp_addon/frontend/ui.js"
     },
     "addon_src/rwkvp_addon/fsrs_calibration.py": {
@@ -282,6 +288,12 @@
       "size": 10286,
       "source_path": "addon_src/rwkvp_addon/fsrs_targets.py"
     },
+    "addon_src/rwkvp_addon/generation_deprecation.py": {
+      "mode": "100644",
+      "sha256": "3fdce6b3f8d4628695aefecaf61a9ecd6fcdb5b5d63f020c257eccf022e55311",
+      "size": 2420,
+      "source_path": "addon_src/rwkvp_addon/generation_deprecation.py"
+    },
     "addon_src/rwkvp_addon/glossary.py": {
       "mode": "100644",
       "sha256": "2eda7168e6b1ce61c22cbdd8525d62a53d3c7a5910fdea1dc8b3b66fe7d22a49",
@@ -290,8 +302,8 @@
     },
     "addon_src/rwkvp_addon/gpu_math_comparison.py": {
       "mode": "100644",
-      "sha256": "0e0a70d17d7d60f7aaf8ada0c9463b7f9357dc3808dbbf68d28c4feaac089f5b",
-      "size": 10625,
+      "sha256": "402e257e7cac8f49413c268561dd32e596d08a31892fd1940f110f7d359b25fb",
+      "size": 11498,
       "source_path": "addon_src/rwkvp_addon/gpu_math_comparison.py"
     },
     "addon_src/rwkvp_addon/gpu_math_comparison_html.py": {
@@ -320,14 +332,14 @@
     },
     "addon_src/rwkvp_addon/gui/behavior_lab_dialog.py": {
       "mode": "100644",
-      "sha256": "17bdd05cca021b3fa1bc422ff3370d45be50f08bf04a3639ab4a483003a811bf",
-      "size": 12009,
+      "sha256": "96a0279ffc52cef8e99aca2cfc6c9d9b54b3253dbf87950a8f14d22629b9350b",
+      "size": 12010,
       "source_path": "addon_src/rwkvp_addon/gui/behavior_lab_dialog.py"
     },
     "addon_src/rwkvp_addon/gui/browser_card_info.py": {
       "mode": "100644",
-      "sha256": "85af3bac60dfe3fb0110ce0c7ea28dea789f5f5a5e1a30d252947fed69f76608",
-      "size": 12957,
+      "sha256": "0fede580631d583572665fb51b57010c1d16fb74b966827df0027b5b5375b4cf",
+      "size": 13351,
       "source_path": "addon_src/rwkvp_addon/gui/browser_card_info.py"
     },
     "addon_src/rwkvp_addon/gui/calibration_dialog.py": {
@@ -338,14 +350,14 @@
     },
     "addon_src/rwkvp_addon/gui/card_info.py": {
       "mode": "100644",
-      "sha256": "7398e9d1109b2a23a94607db35bc5427f46cd3bb2a504712b59657378a792d7c",
-      "size": 10311,
+      "sha256": "878847d48c4bf2daad9398901121e33b1e4a02a77605e62ecaff9e646e1f60b2",
+      "size": 11722,
       "source_path": "addon_src/rwkvp_addon/gui/card_info.py"
     },
     "addon_src/rwkvp_addon/gui/checkpoint_failure.py": {
       "mode": "100644",
-      "sha256": "b5a3c4dbb9859c394c77684622d4b473f0952436f450286718d9f030a62a3edc",
-      "size": 4874,
+      "sha256": "f2810f1e5555c16b58f0333be90cbabbbb0771457e73aaf00a3dabd317c9caa2",
+      "size": 5722,
       "source_path": "addon_src/rwkvp_addon/gui/checkpoint_failure.py"
     },
     "addon_src/rwkvp_addon/gui/common.py": {
@@ -356,8 +368,8 @@
     },
     "addon_src/rwkvp_addon/gui/config_dialog.py": {
       "mode": "100644",
-      "sha256": "3c5737cd216b815ea1a28a86c304976a10e93114f1d356600fd919cdf789a918",
-      "size": 43718,
+      "sha256": "f46a0afaac6c5f73c8e26fcd2d5d85a64978f95398ffeb414391a5dd36f0d1f0",
+      "size": 44770,
       "source_path": "addon_src/rwkvp_addon/gui/config_dialog.py"
     },
     "addon_src/rwkvp_addon/gui/curve_reschedule.py": {
@@ -374,8 +386,8 @@
     },
     "addon_src/rwkvp_addon/gui/filtered_deck_dialog.py": {
       "mode": "100644",
-      "sha256": "6c919b1779e4bd524e2961ce6c79ce24e928fd34f8179ac6639da5104c689256",
-      "size": 19177,
+      "sha256": "1b3bd1fe21ea96e876dd97e92d85d099f384571e47cadf65ea7195a303479679",
+      "size": 21135,
       "source_path": "addon_src/rwkvp_addon/gui/filtered_deck_dialog.py"
     },
     "addon_src/rwkvp_addon/gui/gpu_math_comparison_dialog.py": {
@@ -386,14 +398,14 @@
     },
     "addon_src/rwkvp_addon/gui/live_review_bridge.py": {
       "mode": "100644",
-      "sha256": "6848fe3687877d8a2ad06cc6931f1806c3e3ee3dce914edf533d94014003882c",
-      "size": 84762,
+      "sha256": "9f65f8caf5dd8b4393205b8da79546ef298519e58fc781ae5c937b45ccded9e7",
+      "size": 88030,
       "source_path": "addon_src/rwkvp_addon/gui/live_review_bridge.py"
     },
     "addon_src/rwkvp_addon/gui/live_review_dialog.py": {
       "mode": "100644",
-      "sha256": "642027d9956a23c1db5466242bd3ca2193105f8cbf3bfd4e745ea0039dbe12de",
-      "size": 7561,
+      "sha256": "735b8a7edb307718ce53be083c73c64b9d87a78749407c0eed6120e4e1cee259",
+      "size": 8915,
       "source_path": "addon_src/rwkvp_addon/gui/live_review_dialog.py"
     },
     "addon_src/rwkvp_addon/gui/live_review_history_dialog.py": {
@@ -410,8 +422,8 @@
     },
     "addon_src/rwkvp_addon/gui/menu.py": {
       "mode": "100644",
-      "sha256": "2d9ac0e64024a0c8aa24057f3a0eae9dfa457973fa610bf2cfc167e91332bb6e",
-      "size": 52336,
+      "sha256": "76c777ce0a3b90a6030f38e804542fc2a18793e1e4a06cb71f1687bf7e32106a",
+      "size": 56655,
       "source_path": "addon_src/rwkvp_addon/gui/menu.py"
     },
     "addon_src/rwkvp_addon/gui/precision_comparison_dialog.py": {
@@ -428,26 +440,26 @@
     },
     "addon_src/rwkvp_addon/gui/retrievability_dialog.py": {
       "mode": "100644",
-      "sha256": "94b4fa08dbca6fd2e6da1d57cb5ea4579e844ef1c6ceeb2e1d415f86b54a264c",
-      "size": 10019,
+      "sha256": "a80d8c7d34367b61dd08e05fa90f8c2541d1f9e001ead1f15ab888e9c2a67595",
+      "size": 10131,
       "source_path": "addon_src/rwkvp_addon/gui/retrievability_dialog.py"
     },
     "addon_src/rwkvp_addon/gui/setup_wizard_controller.py": {
       "mode": "100644",
-      "sha256": "93ed1652a1a685cce9472f38a3acdfd4c9bef59c54aeb76376b90262210fe394",
-      "size": 146520,
+      "sha256": "e0abea12caec793b1232ad16a4b005932ff88bca0431aacd9ff675b70c2eaa5e",
+      "size": 150915,
       "source_path": "addon_src/rwkvp_addon/gui/setup_wizard_controller.py"
     },
     "addon_src/rwkvp_addon/gui/speed_test_dialog.py": {
       "mode": "100644",
-      "sha256": "d406ebc417fc7d38a535a4f090f9f18e8f70d1ac21c0e952587204c8d8408ea3",
-      "size": 25023,
+      "sha256": "7bab7d6cf14dca33c32be7990638b498f6a6e88af7ebc778c8bf6f6fe5ee2d11",
+      "size": 25000,
       "source_path": "addon_src/rwkvp_addon/gui/speed_test_dialog.py"
     },
     "addon_src/rwkvp_addon/gui/state_comparison_dialog.py": {
       "mode": "100644",
-      "sha256": "0c6b803de178aca8a4a56f9f47230045e639c2a661f6f3937c2456b15694ddde",
-      "size": 14436,
+      "sha256": "09adaeb269f67878f52481f3aa16a68e937c87d5341b1a3f8dc1cba686a9c436",
+      "size": 15317,
       "source_path": "addon_src/rwkvp_addon/gui/state_comparison_dialog.py"
     },
     "addon_src/rwkvp_addon/gui/web_dialog.py": {
@@ -476,8 +488,8 @@
     },
     "addon_src/rwkvp_addon/live_prediction_benchmark.py": {
       "mode": "100644",
-      "sha256": "56f52224761994f89d097715996fe49b8f3c78a4aa55145f439dbe29fa8e253f",
-      "size": 14467,
+      "sha256": "856374fbed79fb863c0806716c3ae7ecfa79f4b5a3cec1301f9432a153835461",
+      "size": 16426,
       "source_path": "addon_src/rwkvp_addon/live_prediction_benchmark.py"
     },
     "addon_src/rwkvp_addon/live_retention_payload.py": {
@@ -488,32 +500,32 @@
     },
     "addon_src/rwkvp_addon/live_retention_table_html.py": {
       "mode": "100644",
-      "sha256": "5c9c359de8efc80e88cb5d02922dfb4bc97a89820de0066df64dc7c4b176d7a7",
-      "size": 14770,
+      "sha256": "f22ec46308d600a3461e10dbf5995d3e5457fb0e80ec098b05643de329a8ed05",
+      "size": 14787,
       "source_path": "addon_src/rwkvp_addon/live_retention_table_html.py"
     },
     "addon_src/rwkvp_addon/live_review_bridge.py": {
       "mode": "100644",
-      "sha256": "3b651660d7abea78579867644f87f9eee7c64a77ceef53761b93f0d9079e22b0",
-      "size": 47782,
+      "sha256": "b7c2ad161e4975ddacb0e96c0b5823c45d9e5254dc0e248f2a952e8b2ba1ccb7",
+      "size": 49084,
       "source_path": "addon_src/rwkvp_addon/live_review_bridge.py"
     },
     "addon_src/rwkvp_addon/live_review_candidates.py": {
       "mode": "100644",
-      "sha256": "70a8d8c17dbbaf5f5312933a041d05b65073581022445d260063b591f479dad4",
-      "size": 8006,
+      "sha256": "1651866530b8857d48e0304b7fe0eaf1cfc2d5a0453a6f704756df80a4b94ef6",
+      "size": 8053,
       "source_path": "addon_src/rwkvp_addon/live_review_candidates.py"
     },
     "addon_src/rwkvp_addon/live_review_engine.py": {
       "mode": "100644",
-      "sha256": "fadafdd1bc3f939a45fdbbd51807863ee7d97939ca99bb187ba5739626d5fcba",
-      "size": 76157,
+      "sha256": "041105a5d5fc78d16bfa7f435d266b9689572afe00cb6f6344f1e64c35a920ba",
+      "size": 77892,
       "source_path": "addon_src/rwkvp_addon/live_review_engine.py"
     },
     "addon_src/rwkvp_addon/live_review_history.py": {
       "mode": "100644",
-      "sha256": "f41a4825c32a864f2e078d98ce5d76bbc8ee77a4e6f13aae6cf0b56c588886a4",
-      "size": 17144,
+      "sha256": "65a4e0137df805b7ee4917427143f4fa6342a9ff88a95066fc0c7588beaaa823",
+      "size": 17978,
       "source_path": "addon_src/rwkvp_addon/live_review_history.py"
     },
     "addon_src/rwkvp_addon/live_review_history_controller.py": {
@@ -530,8 +542,8 @@
     },
     "addon_src/rwkvp_addon/live_review_predictions.py": {
       "mode": "100644",
-      "sha256": "b60d6b79e2973de2a09f7cdc1bf003438ee49a356f127ab389a0d9a96bace8b1",
-      "size": 60208,
+      "sha256": "11540244f364273d440a12ed7601f66a54529574c6ed1cf2830e95e1442ac7d5",
+      "size": 64676,
       "source_path": "addon_src/rwkvp_addon/live_review_predictions.py"
     },
     "addon_src/rwkvp_addon/live_review_retention_html.py": {
@@ -560,8 +572,8 @@
     },
     "addon_src/rwkvp_addon/live_review_termination.py": {
       "mode": "100644",
-      "sha256": "7cb667167cb31afc26df766c35025e369630a9267da01466a8681ba505d83025",
-      "size": 5914,
+      "sha256": "3c9fb6c44eacca36b7fd19743f2046d476271e838c060e5035ae5b0aaeb22271",
+      "size": 8815,
       "source_path": "addon_src/rwkvp_addon/live_review_termination.py"
     },
     "addon_src/rwkvp_addon/metrics.py": {
@@ -590,26 +602,26 @@
     },
     "addon_src/rwkvp_addon/modal_styles.css": {
       "mode": "100644",
-      "sha256": "4c6173f0bd3b972c8fe3219b39505495f004afedff218e32510979b5da734172",
-      "size": 65837,
+      "sha256": "9db8845adf53e0335a99869d172ca75cccaa357bd38a7240624bf01b2c04cde8",
+      "size": 65991,
       "source_path": "addon_src/rwkvp_addon/modal_styles.css"
     },
     "addon_src/rwkvp_addon/model_generation.py": {
       "mode": "100644",
-      "sha256": "9ad1f383c5295646954c884aa0a807b7c459e2572cb9dd3cdbb46d9fca2fefa2",
-      "size": 3763,
+      "sha256": "ceb1e97e609c5952c5bff5b29b1f236a88393dad622be55c1436e2c4246d0485",
+      "size": 9252,
       "source_path": "addon_src/rwkvp_addon/model_generation.py"
     },
     "addon_src/rwkvp_addon/model_storage.py": {
       "mode": "100644",
-      "sha256": "143c7be705080bbf7a2674359475bd8153c278b97c10cf36162d9df98d188a46",
-      "size": 4132,
+      "sha256": "470d6c175521a0a72f7cc935012baa7f554197c7b05de4102103c8247174059f",
+      "size": 4471,
       "source_path": "addon_src/rwkvp_addon/model_storage.py"
     },
     "addon_src/rwkvp_addon/precision_comparison.py": {
       "mode": "100644",
-      "sha256": "a203872ce69898a36c69cc39cd105d58702c82bca617631685304e369fd38ff9",
-      "size": 18896,
+      "sha256": "7c6cbb7db868a87e988369da4961790af4907a5ac4f7f34c76a6fc489fe1138a",
+      "size": 20216,
       "source_path": "addon_src/rwkvp_addon/precision_comparison.py"
     },
     "addon_src/rwkvp_addon/precision_comparison_html.py": {
@@ -626,8 +638,8 @@
     },
     "addon_src/rwkvp_addon/process_many_benchmark.py": {
       "mode": "100644",
-      "sha256": "f22355ef49cb9e1aca43bebaba45a278c7f23f5c4674267053b16af440da9327",
-      "size": 3699,
+      "sha256": "486184cbb9f2414d500c715640569619b21eb70807ebd3a243a2ebb50e65c3c9",
+      "size": 5060,
       "source_path": "addon_src/rwkvp_addon/process_many_benchmark.py"
     },
     "addon_src/rwkvp_addon/process_speed_cache.py": {
@@ -638,8 +650,8 @@
     },
     "addon_src/rwkvp_addon/profile_store.py": {
       "mode": "100644",
-      "sha256": "a8c417771f9f6c8027bf8ddfbc19556da9fb5e3f11284bd2f5cf64092c65200c",
-      "size": 24032,
+      "sha256": "51f1348f36be5d611f740931bebb0325eafd4d6481b747907a4cdc5b9ed7a752",
+      "size": 26014,
       "source_path": "addon_src/rwkvp_addon/profile_store.py"
     },
     "addon_src/rwkvp_addon/progress.py": {
@@ -662,8 +674,8 @@
     },
     "addon_src/rwkvp_addon/retrievability.py": {
       "mode": "100644",
-      "sha256": "42539f5dc26241ac0507765745789dd2ddb7596f47990383b5ee56d111887906",
-      "size": 5530,
+      "sha256": "cbb61be5a2a465e87f41826387516aa90a98c446fe6ed61455c44ebd9d42ca89",
+      "size": 6182,
       "source_path": "addon_src/rwkvp_addon/retrievability.py"
     },
     "addon_src/rwkvp_addon/retrievability_controller.py": {
@@ -686,14 +698,14 @@
     },
     "addon_src/rwkvp_addon/review_load_policy.py": {
       "mode": "100644",
-      "sha256": "96cf0b349c0f306c33f8e0cafcc97362354c3614ff7857052af72bf2fa823f5c",
-      "size": 7377,
+      "sha256": "0aba68e7d1c33017a9a9088d11de8921862608108192d1ac0ce39afcf3a9e9eb",
+      "size": 7798,
       "source_path": "addon_src/rwkvp_addon/review_load_policy.py"
     },
     "addon_src/rwkvp_addon/review_rows.py": {
       "mode": "100644",
-      "sha256": "fcc3dd167d7bc0f6f50621db30711280b68017f209fa69efc897e95411916ce2",
-      "size": 46859,
+      "sha256": "8783bf480fcf562270940fce694f0786fb38b8d3aa62f383921fd39547ae087b",
+      "size": 47249,
       "source_path": "addon_src/rwkvp_addon/review_rows.py"
     },
     "addon_src/rwkvp_addon/review_schema.py": {
@@ -728,8 +740,8 @@
     },
     "addon_src/rwkvp_addon/runtime_inputs.py": {
       "mode": "100644",
-      "sha256": "ed8965a23ca60e3b9148cbf62304d349d7e3435c9a82fab5dca97c961294006a",
-      "size": 531,
+      "sha256": "df1fd4b03b08a72d4080e195446882b8039df174b6c25404feddfe46c5dfd336",
+      "size": 1095,
       "source_path": "addon_src/rwkvp_addon/runtime_inputs.py"
     },
     "addon_src/rwkvp_addon/rwkv_backend.py": {
@@ -758,8 +770,8 @@
     },
     "addon_src/rwkvp_addon/rwkv_processing.py": {
       "mode": "100644",
-      "sha256": "cdbbbc3c1718e4c0ec31fa08670015fb4ef7c8c87b3bd691992013422de44d5a",
-      "size": 20069,
+      "sha256": "08a43e234cd58b5b8491df999b647ebdf4005b89b95e532a858c3e2c6644d685",
+      "size": 22162,
       "source_path": "addon_src/rwkvp_addon/rwkv_processing.py"
     },
     "addon_src/rwkvp_addon/rwkv_runtime_resources.py": {
@@ -770,20 +782,20 @@
     },
     "addon_src/rwkvp_addon/search_filters.py": {
       "mode": "100644",
-      "sha256": "fab5b841c43b368ed0b5fc81da955933e5dca30cbb4a430f64801bd59d837443",
-      "size": 673,
+      "sha256": "502763dc36659b0e6a14e5e2bf927d6b93a2f8527e9f74eb7400a17df4a9d130",
+      "size": 976,
       "source_path": "addon_src/rwkvp_addon/search_filters.py"
     },
     "addon_src/rwkvp_addon/settings_view.py": {
       "mode": "100644",
-      "sha256": "23bf3aa151b07f63f7116c543d310efc253a94fc80ec0feaf8a2cafbd9021c25",
-      "size": 5402,
+      "sha256": "f88b4fb0b4655b71b88d9b0c0c49068d196d59876a26504e72855a9e2bd583cd",
+      "size": 5485,
       "source_path": "addon_src/rwkvp_addon/settings_view.py"
     },
     "addon_src/rwkvp_addon/setup_faq_html.py": {
       "mode": "100644",
-      "sha256": "fadebc2fd50a3f1478d1a111a5b4af2ca9280627cc4590353d2bacbf8906b3a1",
-      "size": 12285,
+      "sha256": "e4b56af0e1e957281d7db68b4193a3013d93c9f29a5edca3f212f88863cf37c0",
+      "size": 15876,
       "source_path": "addon_src/rwkvp_addon/setup_faq_html.py"
     },
     "addon_src/rwkvp_addon/setup_view.py": {
@@ -794,8 +806,8 @@
     },
     "addon_src/rwkvp_addon/setup_wizard.py": {
       "mode": "100644",
-      "sha256": "292ba7499f694777d00fc6f088191f76ec057b756bc976b52992c6ccf9077274",
-      "size": 21098,
+      "sha256": "d435e56e5a2db926391e99d92d4d926ea792845e7248249fd1fbbb8003792f03",
+      "size": 21113,
       "source_path": "addon_src/rwkvp_addon/setup_wizard.py"
     },
     "addon_src/rwkvp_addon/setup_wizard_benchmarks.py": {
@@ -806,8 +818,8 @@
     },
     "addon_src/rwkvp_addon/speed_test.py": {
       "mode": "100644",
-      "sha256": "72fe3b9e5bd935ac44963fe5ff73246f3c627bb37af1af7470bcee8e73f3bf9e",
-      "size": 19463,
+      "sha256": "39651daf8acadb5ae6ec7ee28b9511c116e9704245f20bac5e9fc90c393338c3",
+      "size": 20338,
       "source_path": "addon_src/rwkvp_addon/speed_test.py"
     },
     "addon_src/rwkvp_addon/speed_test_html.py": {
@@ -818,20 +830,20 @@
     },
     "addon_src/rwkvp_addon/state_comparison.py": {
       "mode": "100644",
-      "sha256": "d751a0a91c469061020376b218390bdb451e5a1a3cb60df49c51f52e5fc82f19",
-      "size": 37333,
+      "sha256": "4a5bc48a1d3ab6bcb1d28cacce841382abe18e58a5bfffef1277724e75ecd90b",
+      "size": 43615,
       "source_path": "addon_src/rwkvp_addon/state_comparison.py"
     },
     "addon_src/rwkvp_addon/state_comparison_html.py": {
       "mode": "100644",
-      "sha256": "f075cb04e26aa87cdeca6adf87c0cee6dd014719abf7e3a1af4350be7fd749c2",
+      "sha256": "3ad1833e398cf1f8946248101da35e466ab937557785faab7b245faf7ae9ac47",
       "size": 7520,
       "source_path": "addon_src/rwkvp_addon/state_comparison_html.py"
     },
     "addon_src/rwkvp_addon/study_session_controller.py": {
       "mode": "100644",
-      "sha256": "e8059389509d9199a3a36a8f07a998a1de2ab8baf059cb87b58efe1d5a55e54b",
-      "size": 24150,
+      "sha256": "0b764e4dd9fc2fa74e4e1feba73e2a565d064874553ac6d128d98d31a3653e96",
+      "size": 26075,
       "source_path": "addon_src/rwkvp_addon/study_session_controller.py"
     },
     "addon_src/rwkvp_addon/study_session_html.py": {
@@ -860,14 +872,14 @@
     },
     "addon_src/rwkvp_addon/timestamp_context.py": {
       "mode": "100644",
-      "sha256": "be7876bbab7c0cf44522697bb4dc967c98cbb546d7761985206b062fb6203a25",
-      "size": 3138,
+      "sha256": "d2eb6ef3be371bda1521a7c6d406129a910f05bce96c1ff57bedc42700198202",
+      "size": 3139,
       "source_path": "addon_src/rwkvp_addon/timestamp_context.py"
     },
     "addon_src/rwkvp_addon/um_plus.py": {
       "mode": "100644",
-      "sha256": "c4fd2c9e7ed5188e93c97eafd6813110353a89b95a0f3abae1a5fa3524078978",
-      "size": 4442,
+      "sha256": "b515c6aa27fc5b6a3cde132eb12e15d6fa814942a7195388eda5e41966f1fc6a",
+      "size": 4523,
       "source_path": "addon_src/rwkvp_addon/um_plus.py"
     },
     "addon_src/rwkvp_addon/um_plus_graph.py": {
@@ -876,22 +888,40 @@
       "size": 10423,
       "source_path": "addon_src/rwkvp_addon/um_plus_graph.py"
     },
+    "addon_src/rwkvp_addon/v2o_history.py": {
+      "mode": "100644",
+      "sha256": "2de6abec7b3c398ea0acaa16d9223b9b4ac0158931278f05489388ee55de6fee",
+      "size": 9989,
+      "source_path": "addon_src/rwkvp_addon/v2o_history.py"
+    },
+    "addon_src/rwkvp_addon/v2o_inputs.py": {
+      "mode": "100644",
+      "sha256": "997d6b931aac1013c62c91d885675c3ae8bbd343e15f042837560fb7abf335af",
+      "size": 25120,
+      "source_path": "addon_src/rwkvp_addon/v2o_inputs.py"
+    },
+    "addon_src/rwkvp_addon/v2o_runtime.py": {
+      "mode": "100644",
+      "sha256": "7a796abeb050a602b8b6318f4906c4e2daa8cf8cdf663bdc87d5642b2203f7d2",
+      "size": 6669,
+      "source_path": "addon_src/rwkvp_addon/v2o_runtime.py"
+    },
     "addon_src/rwkvp_addon/v5o_history.py": {
       "mode": "100644",
-      "sha256": "fc5a5f8bf84f7d07ac001ccf30038fa47659132c10150424bb89acbf70456fc3",
+      "sha256": "0453bef5bdbb812f28c55450048653bb61b8bd11aca84d98e3dbad5eba655f15",
       "size": 8606,
       "source_path": "addon_src/rwkvp_addon/v5o_history.py"
     },
     "addon_src/rwkvp_addon/v5o_review_rows.py": {
       "mode": "100644",
-      "sha256": "55544835b7294b88ff7d7fb08e1ce268af8b3f7a13b434fb1bf8b35db75edac8",
-      "size": 11660,
+      "sha256": "126cb5f143bacda20019a2750c9c155c89280432e2a26b8fd6424c880eca3f7f",
+      "size": 11661,
       "source_path": "addon_src/rwkvp_addon/v5o_review_rows.py"
     },
     "addon_src/rwkvp_addon/vendor_bootstrap.py": {
       "mode": "100644",
-      "sha256": "b00158277ed39e23e22d91999ad6ee28dac7e806fbbb5ac151d87879b5dc7711",
-      "size": 8434,
+      "sha256": "a3e8b184d2f0c7a9f056ba8afb673a4c414055dac94e83625b14447866cf1203",
+      "size": 10192,
       "source_path": "addon_src/rwkvp_addon/vendor_bootstrap.py"
     },
     "addon_src/rwkvp_addon/web_dialog_bridge.py": {
@@ -920,13 +950,13 @@
     },
     "rwkv-models.lock.json": {
       "mode": "100644",
-      "sha256": "63f230cd7e0309f305cbbf5d4f313013588cb80fd00bc9ffbe9d16f1605b3128",
-      "size": 1050,
+      "sha256": "aa98fc40214a0b8d6f1ac503b76c1ccbb992ade6c99f27b74a836d731ee5680c",
+      "size": 1726,
       "source_path": "rwkv-models.lock.json"
     },
     "rwkv-srs.lock.json": {
       "mode": "100644",
-      "sha256": "09b0d5e8a1053cf359c317aa86982677c8a65b946a0b9525db50b0651a0e2bd5",
+      "sha256": "096769e5ca7b4088d6a540b352e3c7dbe74fea5ab899282c8ea129194ed1aed0",
       "size": 1341,
       "source_path": "rwkv-srs.lock.json"
     },
@@ -938,19 +968,19 @@
     },
     "scripts/package_addon.py": {
       "mode": "100644",
-      "sha256": "ab24c1abcf3c1bf11bc866c593089be9e933ea276be5721c0a6bbed5f222f225",
-      "size": 45950,
+      "sha256": "302e283794cb5f7ef2b5e486f2f8248c79057be6e47edb1aece373d048cbeef7",
+      "size": 48501,
       "source_path": "scripts/package_addon.py"
     },
     "scripts/validate_addon_bundle.py": {
       "mode": "100644",
-      "sha256": "487781e05f5b9bf004c3076521daa8cde0ef628224ade33afece07a3f40a9973",
-      "size": 21652,
+      "sha256": "4c368095b718685d4db36afa3e21dbe687267c608f9b110940190a5c218166ab",
+      "size": 23125,
       "source_path": "scripts/validate_addon_bundle.py"
     }
   },
-  "policy_sha256": "6147ecdc111142162d450077a0187c8f19646e62f5c41f7849c78e298a9890a0",
+  "policy_sha256": "85a60b38c2d8c17a7a16ed853c907d01ddaa1a0f071e5c35b4dd45b7e5743c6e",
   "schema_version": 1,
-  "source_commit": "d55c454a9715a2878fbe07f486a4559ee0152ba6",
+  "source_commit": "d9cfde29bc2c663c00d3ede9e171cdd65666992a",
   "source_repository": "rwkv4anki-private"
 }

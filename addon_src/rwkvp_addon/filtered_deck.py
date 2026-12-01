@@ -32,7 +32,7 @@ from .rwkv_modes import (
 from .rwkv_modes import (
     top_level_deck_label as _top_level_deck_label,
 )
-from .search_filters import required_search_with_filter
+from .search_filters import ANKI_FILTERED_DECK_GATHER_EXCLUSIONS, required_search_with_filter
 
 
 @dataclass(frozen=True)
@@ -151,11 +151,7 @@ def build_filtered_deck_plan(
         predicted_candidates,
         settings=settings,
     )
-    expected = (
-        sum(candidate.predicted_retrievability for candidate in selected) / len(selected)
-        if selected
-        else None
-    )
+    expected = _expected_retrievability(selected)
     deck_name = generated_deck_name_from_prefix(
         deck_name_prefix or generated_deck_name_prefix(source_deck_name),
         expected,
@@ -171,19 +167,104 @@ def build_filtered_deck_plan(
     )
 
 
+@dataclass(frozen=True)
+class HeldCardCounts:
+    """Matching cards Anki will not gather into a new filtered deck."""
+
+    in_filtered_deck: int = 0
+    buried: int = 0
+
+    @property
+    def total(self) -> int:
+        return self.in_filtered_deck + self.buried
+
+
 def filtered_deck_candidate_search(
     base_search: str,
     settings: FilteredDeckSettings,
     *,
     extra_search: str | None = None,
 ) -> str:
+    # Pick only cards Anki will gather; a held card would leave its slot empty.
+    search = f"{_source_search(base_search, settings)} {ANKI_FILTERED_DECK_GATHER_EXCLUSIONS}"
+    return required_search_with_filter(search.strip(), extra_search)
+
+
+def filtered_deck_held_card_searches(
+    base_search: str,
+    settings: FilteredDeckSettings,
+    *,
+    extra_search: str | None = None,
+) -> tuple[str, str]:
+    """Return searches for matching cards in another filtered deck, and buried ones.
+
+    A buried card inside another filtered deck counts once, as in that deck.
+    """
+
+    source = _source_search(base_search, settings)
+    return (
+        required_search_with_filter(f"{source} deck:filtered".strip(), extra_search),
+        required_search_with_filter(f"{source} is:buried -deck:filtered".strip(), extra_search),
+    )
+
+
+def held_cards_note(counts: HeldCardCounts) -> str:
+    """Explain the matching cards a generated deck had to leave out."""
+
+    total = counts.total
+    if total <= 0:
+        return ""
+    subject = "1 matching card was" if total == 1 else f"{total} matching cards were"
+    if counts.buried == 0 or counts.in_filtered_deck == 0:
+        verb = "it is" if total == 1 else "they are"
+        reason = "already in another filtered deck" if counts.buried == 0 else "buried"
+        return f"{subject} left out because {verb} {reason}."
+    in_filtered = (
+        "1 is" if counts.in_filtered_deck == 1 else f"{counts.in_filtered_deck} are"
+    )
+    buried = "1 is" if counts.buried == 1 else f"{counts.buried} are"
+    return (
+        f"{subject} left out: {in_filtered} already in another filtered deck "
+        f"and {buried} buried."
+    )
+
+
+def _source_search(base_search: str, settings: FilteredDeckSettings) -> str:
     search = base_search.strip()
     if settings.same_day_only:
         search = f"{search} rated:1" if search else "rated:1"
-    elif settings.random_card_percent > 0:
-        # Match Anki's gathering exclusions before drawing from the universe.
-        search = f"{search} -is:buried -deck:filtered".strip()
-    return required_search_with_filter(search, extra_search)
+    return search
+
+
+def plan_with_gathered_cards(
+    plan: FilteredDeckPlan,
+    gathered_card_ids: Iterable[int],
+    *,
+    deck_name_prefix: str,
+) -> FilteredDeckPlan:
+    """Narrow a plan to the cards Anki actually moved into its deck.
+
+    The searches above already leave out cards Anki refuses, so this only
+    changes the plan when a card changed while the deck was being planned.
+    """
+
+    gathered = {int(card_id) for card_id in gathered_card_ids}
+    selected = [candidate for candidate in plan.selected if candidate.card_id in gathered]
+    if len(selected) == len(plan.selected):
+        return plan
+    expected = _expected_retrievability(selected)
+    return replace(
+        plan,
+        selected=selected,
+        expected_retrievability=expected,
+        deck_name=generated_deck_name_from_prefix(deck_name_prefix, expected),
+    )
+
+
+def _expected_retrievability(selected: list[FilteredDeckCandidate]) -> float | None:
+    if not selected:
+        return None
+    return sum(candidate.predicted_retrievability for candidate in selected) / len(selected)
 
 
 def ensure_filtered_deck_plan_has_selected_cards(plan: FilteredDeckPlan) -> None:

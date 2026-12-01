@@ -5,7 +5,7 @@ import os
 import re
 import shutil
 import tempfile
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -17,6 +17,7 @@ from .constants import USER_FILES_ROOT
 from .model_generation import (
     DEFAULT_MODEL_GENERATION,
     MODEL_GENERATIONS,
+    model_generation_capabilities,
     normalize_model_generation,
 )
 from .model_storage import legacy_model_generation
@@ -153,8 +154,7 @@ class ProfileStore:
 
     @property
     def checkpoints_dir(self) -> Path:
-        generation = normalize_model_generation(self.model_generation)
-        folder = {"v1": "v1", "v5o": "v5"}[generation]
+        folder = model_generation_capabilities(self.model_generation).storage_subdirectory
         return self.checkpoint_directory or self.root / "checkpoints" / folder
 
     @property
@@ -248,6 +248,27 @@ class ProfileStore:
         if _is_linked_path(snapshots) or _is_linked_path(directory):
             raise ValueError("Checkpoint snapshot directories must not be symbolic links")
         return directory
+
+    def existing_checkpoint_state_precision(self) -> str | None:
+        """The card/note storage precision of this generation's checkpoint, if one exists.
+
+        A complete or a partial checkpoint counts. A manifest written before the
+        precision choice existed describes an FP32 checkpoint. Read-only: nothing
+        is created or migrated, and an unreadable manifest counts as no checkpoint.
+        """
+
+        try:
+            manifest = self.manifest()
+            if not isinstance(manifest, dict) or not manifest:
+                return None
+            directory = self._checkpoint_data_directory(manifest)
+            suffix = rwkv_checkpoint_suffix()
+            if not any((directory / f"{name}{suffix}").is_file() for name in ("latest", "partial")):
+                return None
+        except (OSError, ValueError):
+            return None
+        precision = manifest.get("state_precision", "fp32")
+        return precision if precision in {"fp16", "fp32"} else None
 
     def create_checkpoint_snapshot(self) -> ProfileStore:
         """Allocate an unpublished snapshot whose native backing paths stay stable.
@@ -492,14 +513,41 @@ def _usable_checkpoint_path(value: Any) -> bool:
     return path.exists() and is_checkpoint_path_for_backend(path)
 
 
+# Present only in manifests of the current v2o; the retired, unrelated earlier
+# v2o (generation "v2o", model "rwkv-p-v2o") never wrote it (v2o goal D5).
+V2O_MODEL_IDENTITY_MANIFEST_KEY = "v2o_model_identity"
+
+
+def profile_checkpoint_state_precision(
+    profile_name: str, generations: Iterable[str]
+) -> str | None:
+    """The storage precision of the profile's checkpoint: "fp16", "fp32" or None.
+
+    The first of ``generations`` that has a checkpoint decides. The profile's
+    store is opened as every operation opens it, so an older folder layout is
+    migrated first.
+    """
+
+    store = ProfileStore.for_profile(profile_name)
+    for generation in generations:
+        precision = store.for_generation(generation).existing_checkpoint_state_precision()
+        if precision is not None:
+            return precision
+    return None
+
+
 def _checkpoint_manifest_generation(manifest: dict[str, Any]) -> str | None:
     """Resolve legacy state without applying forgiving user-config defaults."""
     generation = manifest.get("model_generation")
-    if generation is not None:
-        return generation if generation in MODEL_GENERATIONS else None
     model_id = manifest.get("model_id")
     if model_id == "rwkv-p-v2o":
         return None
+    if generation == "v2o" and not isinstance(
+        manifest.get(V2O_MODEL_IDENTITY_MANIFEST_KEY), Mapping
+    ):
+        return None
+    if generation is not None:
+        return generation if generation in MODEL_GENERATIONS else None
     return legacy_model_generation(model_id)
 
 
@@ -517,7 +565,7 @@ def _migrate_legacy_checkpoint(store: ProfileStore) -> None:
     generation = _checkpoint_manifest_generation(manifest)
     if generation is None:
         # Preserve retired/unknown state in place. It must not become a valid
-        # V1 checkpoint merely because stale configuration falls back to V1.
+        # v1 checkpoint merely because stale configuration falls back to v1.
         return
     target = store.for_generation(generation)
     target._recover_checkpoint_publication()

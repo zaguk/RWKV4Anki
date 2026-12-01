@@ -20,9 +20,10 @@ acknowledge that work as the foundation of this project.
 
 **AI-authorship disclaimer:** This entire RWKV4Anki project—including its Anki
 integration, user interface, checkpoint orchestration, tests, tooling,
-documentation, and subsequent development—was coded by OpenAI’s Codex under
-human direction. RWKV-SRS carries the same disclosure for its adaptation, Rust
-implementation, Python bindings, tests, and tooling. This statement does not
+documentation, and subsequent development—was coded by AI under human
+direction: by OpenAI’s Codex through release v0.1.2, and by Anthropic’s Claude
+since then (v2o and release v0.1.3). RWKV-SRS carries the same disclosure for
+its adaptation, Rust implementation, Python bindings, tests, and tooling. This statement does not
 supersede the attribution above for the original RWKV source on which these
 projects were based.
 
@@ -51,8 +52,8 @@ separate parameter set for each user, the benchmark trained one shared model on
 5,000 users and evaluated it on different users, repeating the split for full
 coverage.
 
-The V1 model and state provide two useful kinds of prediction; V5o-a supports
-Immediate predictions only:
+The v1 model and state provide two useful kinds of prediction; v2o and v5o
+support Immediate predictions only:
 
 - **RWKV Immediate (RWKV-P)** estimates recall immediately before a review.
   Because it incorporates the latest answers from across the collection, it is
@@ -89,18 +90,39 @@ the same margin for every individual collection.
 - **Local checkpoints:** preserve RWKV’s recurrent collection state so it does
   not need to be rebuilt whenever Anki starts.
 
-Supported model generations are V1 (Immediate and curves) and V5 (Immediate,
-using V5o-a). Both support optionally including deleted-card review history in
-state building; deleted cards are never offered for study. New profiles
-default to V1. Select V5 in **Settings → Advanced → RWKV State Settings → RWKV
-Generation**. Forgetting-curve features and Behavior Lab are available with V1.
+Supported model generations are v2o (Immediate), v1 (Immediate and curves) and
+v5o (Immediate, using v5o-a; deprecated). v1 is the original model described
+above; the “o” marks generations trained for this project. New profiles start
+on v2o, and an existing installation keeps the generation it was using. Choose
+a generation in **Settings → Advanced → RWKV State Settings → RWKV
+Generation**; each generation keeps its own checkpoint. Forgetting-curve
+features and Behavior Lab are available with v1.
 
-**V5o-a is experimental and intended to be superseded by a future model
-generation.** It is an optional model choice, not the new-profile default.
+v2o reads Anki’s review log, card list and deck list directly and derives its
+own inputs from them. It predicts recall for the moment a review starts, which
+it works out as the time Anki recorded the answer minus the answer time; v1 was
+trained on the time of the answer. Compared with v1 on the last 1,000 users of
+the dataset, whom v2o was not trained on, with both predicting for the start of
+each review and counting only cards that had not been deleted, v2o scored 1.44%
+better overall and was the better model for 96.3% of those users. That result is
+an aggregate and does not guarantee the same margin for every collection;
+**Compare Generations** in Advanced Settings tests the generations on your own
+reviews.
+
+v2o cannot predict a card until that card has a learning review: a
+card imported together with its scheduling may have none, and v2o then leaves
+it out of Live Sessions until it is learned again.
+
+All three generations support optionally including deleted-card review history
+in state building; deleted cards are never offered for study.
+
+**v5o is deprecated.** It will be removed in a future release, and v2o is its
+replacement.
 
 ### Model choices and precision
 
-- **Bundled models:** two V1 models and V5o-a for the V5 generation.
+- **Bundled models:** two v1 models, two v2o weight sets (`v2o-w1-9000e15`, the
+  default, and `v2o-w1-9000`) and v5o-a for the v5o generation.
 - **FP16 card/note storage is on for new configurations.** It halves those tensor
   payloads, not total RAM or checkpoint size. Rounding can slightly change
   predictions. Existing FP16 or FP32 choices are preserved. Switching storage
@@ -145,6 +167,15 @@ next cards. Rarely, Undo encounters one of those deck updates before it reaches
 the answer you intended to undo. If Undo appears to do nothing, leaves the
 current card visible, or shows a different card, use Undo once more.
 
+### A Live Session can show an imported, overdue card late
+
+This concerns only a collection into which you imported a deck together with
+its scheduling, and only cards that were already overdue when that collection
+was created. Until such a card is reviewed once in this collection, Anki places
+it after the next card of a Live Session, so it can appear later than RWKV
+intended, sometimes only at the end of the session. Every card is still shown,
+and every answer is recorded as usual.
+
 ## How to install
 
 1. Open this repository’s [Releases](../../releases) page.
@@ -177,10 +208,10 @@ python scripts/package_addon.py --version dev
 
 The packager downloads only the exact RWKV-SRS wheel selected by
 `rwkv-srs.lock.json` and verifies the release’s hashes and provenance. It also
-downloads the three stable models declared by `rwkv-models.lock.json` (two V1
-models and V5o-a), verifies
-their SHA-256 values, and includes them in their generation-specific
-`rwkv_srs/pretrained/v1/` or `rwkv_srs/pretrained/v5/` directories. Anki does
+downloads the five stable models declared by `rwkv-models.lock.json` (two v1
+models, two v2o weight sets and v5o-a), verifies their SHA-256 values, and
+includes them in their generation-specific `rwkv_srs/pretrained/v1/`,
+`rwkv_srs/pretrained/v2o/` or `rwkv_srs/pretrained/v5/` directories. Anki does
 not download the runtime or models after installation.
 
 Official GitHub Releases build each architecture on a matching native runner.

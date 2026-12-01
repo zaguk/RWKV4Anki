@@ -36,6 +36,24 @@ LIVE_REVIEW_LIMIT_TOOLTIP = (
     "Ends the RWKV Live Session after this many completed reviews. Undoing a "
     "review lowers the count, so re-answering it only counts once."
 )
+LIVE_REVIEW_MINIMUM_CARD_LIMIT_LABEL = "Minimum cards"
+LIVE_REVIEW_CARD_LIMIT_LABEL = "Maximum cards"
+LIVE_REVIEW_MINIMUM_CARD_LIMIT_TOOLTIP = (
+    "If the live queue runs short before this many different cards are answered, "
+    "RWKV widens the non-same-day threshold in small steps to find more candidates. "
+    "Same-day cards are not widened."
+)
+LIVE_REVIEW_CARD_LIMIT_TOOLTIP = (
+    "Ends the RWKV Live Session after this many different cards are answered. A "
+    "card that comes back later in the session does not count again. Undoing a "
+    "card's only answer lowers the count."
+)
+LIVE_REVIEW_LIMIT_UNIT_TOOLTIP = (
+    "Switch off to count reviews; on to count cards. Reviews counts every answer, "
+    "so a card answered again later in the session counts again. Cards counts each "
+    "card once per session, however often it is answered in it. Applies to the "
+    "minimum and maximum."
+)
 LIVE_REVIEW_SAME_DAY_ONLY_TOOLTIP = (
     "Start a same-day-only Live Session using only cards already reviewed today. "
     "The main button starts the full session with both same-day and other eligible cards."
@@ -117,6 +135,7 @@ class LiveReviewDialog(WebDialogHost):
             retentions=request.retentions,
             review_limit=request.maximum,
             minimum_review_limit=request.minimum,
+            limit_unit=request.limit_unit,
             order_index=request.order_index,
             same_day_only=request.same_day_only,
             extra_search=request.extra_search,
@@ -152,8 +171,8 @@ def _live_review_form_spec() -> StudySessionFormSpec:
         intro=("Study with a queue that refreshes RWKV retrievability after every review."),
         size_section_title="Session Size and Ordering",
         size_section_intro=(
-            "Choose when minimum-review widening applies, when the session ends, "
-            "and how selected cards are ordered."
+            "Choose when minimum widening applies, when the session ends, whether "
+            "these limits count reviews or cards, and how selected cards are ordered."
         ),
         minimum_label=LIVE_REVIEW_MINIMUM_LIMIT_LABEL,
         minimum_description=LIVE_REVIEW_MINIMUM_LIMIT_TOOLTIP,
@@ -172,6 +191,12 @@ def _live_review_form_spec() -> StudySessionFormSpec:
         same_day_description=LIVE_REVIEW_SAME_DAY_ONLY_TOOLTIP,
         split_same_day_action=True,
         random_card_available=True,
+        limit_unit_available=True,
+        limit_unit_description=LIVE_REVIEW_LIMIT_UNIT_TOOLTIP,
+        minimum_cards_label=LIVE_REVIEW_MINIMUM_CARD_LIMIT_LABEL,
+        minimum_cards_description=LIVE_REVIEW_MINIMUM_CARD_LIMIT_TOOLTIP,
+        maximum_cards_label=LIVE_REVIEW_CARD_LIMIT_LABEL,
+        maximum_cards_description=LIVE_REVIEW_CARD_LIMIT_TOOLTIP,
     )
 
 

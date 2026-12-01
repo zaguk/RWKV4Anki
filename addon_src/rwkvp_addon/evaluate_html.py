@@ -11,7 +11,7 @@ from .modal_html import (
     ModalDisclosure,
     ModalField,
 )
-from .model_generation import model_generation_label
+from .model_generation import model_generation_choice_label, model_generation_label
 from .svelte_ui import render_svelte_document
 
 if TYPE_CHECKING:
@@ -171,7 +171,7 @@ def render_evaluate_dialog_html(
         kind="select",
         value=comparison_generation or "",
         options=(FieldOption("", "FSRS-6 (default)"), *(
-            FieldOption(value, f"RWKV {model_generation_label(value)}")
+            FieldOption(value, f"RWKV {model_generation_choice_label(value)}")
             for value in comparison_generations
         )),
         tooltip=(

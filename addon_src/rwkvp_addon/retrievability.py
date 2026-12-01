@@ -19,6 +19,9 @@ class CardPrediction:
     retrievability: float
     elapsed_days: float | None = None
     elapsed_seconds: float | None = None
+    # The generation cannot predict this card at all (v2o without a retained
+    # answer): skipped, but never logged as an invalid prediction.
+    unavailable: bool = False
 
 
 @dataclass(frozen=True)
@@ -37,6 +40,7 @@ def predict_card_retrievability(
     review_data: ReviewData,
     target_timestamp_seconds: float,
     predictor,
+    is_available=None,
 ) -> list[CardPrediction]:
     card_id_list = [int(card_id) for card_id in card_ids]
     rows = prediction_rows_for_card_ids(
@@ -44,19 +48,26 @@ def predict_card_retrievability(
         review_data,
         target_timestamp_seconds=target_timestamp_seconds,
     )
-    probabilities = predictor(rows)
+    available = (
+        [True] * len(rows) if is_available is None
+        else [bool(is_available(card_id)) for card_id in card_id_list]
+    )
+    predicted = iter(predictor([row for row, ok in zip(rows, available, strict=True) if ok]))
     predictions: list[CardPrediction] = []
-    for card_id, row, probability in zip(card_id_list, rows, probabilities, strict=True):
+    for card_id, row, ok in zip(card_id_list, rows, available, strict=True):
         predictions.append(
             CardPrediction(
                 card_id=card_id,
                 deck_id=row.get("deck_id"),
                 preset_id=row.get("preset_id"),
-                retrievability=float(probability),
+                retrievability=float(next(predicted)) if ok else float("nan"),
                 elapsed_days=float(row["elapsed_days"]),
                 elapsed_seconds=float(row["elapsed_seconds"]),
+                unavailable=not ok,
             )
         )
+    if next(predicted, None) is not None:
+        raise RuntimeError("The predictor returned more values than requested rows.")
     return predictions
 
 
@@ -145,7 +156,8 @@ def summarize_retrievability(
     if not rows:
         return RetrievabilitySummary(count=0, average=None, bins=[], total_count=0)
     valid_rows = [row for row in rows if math.isfinite(row.retrievability)]
-    invalid_rows = tuple(row for row in rows if not math.isfinite(row.retrievability))
+    skipped_rows = [row for row in rows if not math.isfinite(row.retrievability)]
+    invalid_rows = tuple(row for row in skipped_rows if not row.unavailable)
     values = [row.retrievability for row in valid_rows]
     bin_count = int(round(1.0 / bin_size))
     counts = [0 for _ in range(bin_count)]
@@ -161,7 +173,7 @@ def summarize_retrievability(
         count=len(values),
         average=mean(values) if values else None,
         bins=bins,
-        skipped_count=len(invalid_rows),
+        skipped_count=len(skipped_rows),
         total_count=len(rows),
         invalid_predictions=invalid_rows,
     )

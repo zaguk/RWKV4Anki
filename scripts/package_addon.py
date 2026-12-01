@@ -22,12 +22,14 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 try:
+    import scripts.validate_addon_bundle as _bundle_validation
     from scripts.validate_addon_bundle import (
         MIN_ANKI_POINT_VERSION,
         TESTED_ANKI_POINT_VERSION,
         validate_stage,
     )
 except ModuleNotFoundError:  # Direct execution from the scripts directory.
+    import validate_addon_bundle as _bundle_validation  # type: ignore[import-not-found,no-redef]
     from validate_addon_bundle import (  # type: ignore[import-not-found,no-redef]
         MIN_ANKI_POINT_VERSION,
         TESTED_ANKI_POINT_VERSION,
@@ -58,8 +60,15 @@ VERSION_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.+-]*")
 ASSET_NAME_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.+-]*")
 ZIP_TIMESTAMP = (1980, 1, 1, 0, 0, 0)
 NOTICE_NAMES = {"THIRD_PARTY_LICENSES.txt", "THIRD_PARTY_NOTICES.md"}
-MODEL_GENERATIONS = ("v1", "v5")
+# Generation model directories under rwkv_srs/pretrained/ (also the model-lock
+# ``generation`` values).
+MODEL_GENERATIONS = ("v1", "v2o", "v5")
 V5_MODEL_NAME = "v5o-a.safetensors"
+# The current v2o's two pinned weight sets live in validate_addon_bundle
+# (V2O_MODEL_SHA256), shared with bundle validation; the retired earlier v2o's
+# ``rwkv-p-v2o.safetensors`` is never accepted.
+REQUIRED_NATIVE_API = 81
+REQUIRED_RWKV_SRS_RELEASE = "0.1.2"
 
 
 class PackagingError(ValueError):
@@ -1020,6 +1029,19 @@ def _stage_models(
         return _model_records(embedded, package_root.parent), "wheel", None
 
     model_lock = _load_model_lock(model_lock_path)
+    missing = [
+        generation
+        for generation in MODEL_GENERATIONS
+        if generation not in {asset.generation for asset in model_lock.models}
+    ]
+    if missing:
+        # A build from such a lock would silently omit a supported generation
+        # (v2o goal D14).
+        raise PackagingError(
+            "the RWKV model lock has no models for generation(s) "
+            f"{', '.join(missing)}; pin them in the lock or pass --models-dir with "
+            "v1/, v2o/ and v5/"
+        )
     destination.mkdir(parents=True, exist_ok=True)
     copied: list[Path] = []
     source_urls: dict[str, str] = {}
@@ -1030,6 +1052,7 @@ def _stage_models(
             offline=offline,
         )
         target = destination / asset.generation / asset.name
+        _require_pinned_v2o_model(asset.generation, downloaded)
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(downloaded, target)
         copied.append(target)
@@ -1061,13 +1084,14 @@ def _copy_local_models(source: Path, destination: Path) -> list[Path]:
     unsupported = sorted(discovered - accepted)
     if unsupported:
         raise PackagingError(
-            "models directory contains .safetensors outside v1/ or v5/: "
+            "models directory contains .safetensors outside v1/, v2o/ or v5/: "
             f"{unsupported[0]}"
         )
     targets: set[Path] = set()
     for generation, model in candidates:
         if model.is_symlink() or not model.is_file():
             raise PackagingError(f"model must be an ordinary file: {model}")
+        _require_pinned_v2o_model(generation, model)
         target = destination / generation / model.name
         if target in targets:
             raise PackagingError(f"duplicate local model target: {target}")
@@ -1097,11 +1121,12 @@ def _normalize_embedded_models(destination: Path) -> list[Path]:
             target = model
         else:
             raise PackagingError(
-                "embedded model must be stored directly under pretrained/v1 or "
-                f"pretrained/v5: {model}"
+                "embedded model must be stored directly under pretrained/v1, "
+                f"pretrained/v2o or pretrained/v5: {model}"
             )
         if target in targets:
             raise PackagingError(f"duplicate embedded model target: {target}")
+        _require_pinned_v2o_model(target.parent.name, model)
         targets.add(target)
         plans.append((model, target))
 
@@ -1163,9 +1188,15 @@ def _smoke_import(vendor_root: Path) -> None:
         "from rwkv_srs.backends import rust; "
         "assert rwkv_srs.backend_name() == 'rust'; "
         "assert rust.__name__ == 'rwkv_srs.backends.rust'; "
-        "from rwkv_srs import V5oReviewBatch; "
+        "from rwkv_srs import V2oReviewBatch, V5oReviewBatch; "
         "from rwkv_srs._native import native_api_version; "
-        "assert native_api_version() >= 80, 'RWKV4Anki requires native API 80 or newer'"
+        f"assert native_api_version() >= {REQUIRED_NATIVE_API}, "
+        f"'RWKV4Anki requires native API {REQUIRED_NATIVE_API} or newer'; "
+        # API 81 development builds before RWKV-SRS 0.1.2 lack the v2o history
+        # checks that take the collection's cards and decks; the add-on refuses
+        # v2o on them (vendor_bootstrap.require_rwkv_v2o_review_batch).
+        "assert hasattr(rwkv_srs, 'checkpoint_history_mismatch'), "
+        f"'RWKV4Anki requires RWKV-SRS {REQUIRED_RWKV_SRS_RELEASE} or newer for v2o'"
     )
     environment = os.environ.copy()
     environment.pop("PYTHONPATH", None)
@@ -1186,10 +1217,30 @@ def _smoke_import(vendor_root: Path) -> None:
 
 def _flat_model_generation(name: str) -> str:
     if name == "rwkv-p-v2o.safetensors":
-        raise PackagingError("V2o models are no longer supported")
+        raise PackagingError(
+            "rwkv-p-v2o.safetensors is the retired earlier v2o; "
+            "provide the current v2o weights under v2o/"
+        )
     if name == "rwkv-p-v5o.safetensors":
-        raise PackagingError("The original V5 model is retired; provide v5o-a.safetensors")
+        raise PackagingError("The original v5o model is retired; provide v5o-a.safetensors")
+    if name == "rwkv-p-v2o-e15.safetensors":
+        # RWKV-SRS's public name of the 15-epoch weights. As a flat file it
+        # would be staged as a v1 model, which the runtime then rejects.
+        raise PackagingError(
+            "rwkv-p-v2o-e15.safetensors is RWKV-SRS's name for a v2o weight set; "
+            "provide it as v2o/v2o-w1-9000e15.safetensors"
+        )
+    if name in _bundle_validation.V2O_MODEL_SHA256:
+        return "v2o"
     return "v5" if name == V5_MODEL_NAME else "v1"
+
+
+def _require_pinned_v2o_model(generation: str, model: Path) -> None:
+    if generation != "v2o":
+        return
+    expected = _bundle_validation.V2O_MODEL_SHA256.get(model.name)
+    if expected is None or _sha256(model) != expected:
+        raise PackagingError(f"not a pinned current v2o model: {model}")
 
 
 def _zip_stage_contents(stage: Path, archive: Path) -> None:

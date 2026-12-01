@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import queue
 import threading
 import time
-from collections.abc import Iterable, Mapping
-from contextlib import suppress
+from bisect import bisect_right
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -16,6 +19,7 @@ from .checkpoint_history import (
     RustCheckpointMetadata,
     checkpoint_history_is_consistent,
     read_rust_checkpoint_metadata,
+    v2o_checkpoint_predates_catalog_fingerprint,
 )
 from .checkpoint_progress import (
     update_checkpoint_consistency,
@@ -37,10 +41,17 @@ from .constants import (
     CHECKPOINT_SAVE_INTERVAL,
     DEFAULT_MODEL_ID,
     LIVE_REVIEW_RUST_UNDO_LIMIT,
+    V2O_MODEL_SHA256,
 )
 from .model_generation import (
     DEFAULT_MODEL_GENERATION,
+    model_generation_capabilities,
+    model_generation_label,
+    model_generation_supports_behavior_lab,
+    model_generation_supports_filtered_review_normalization,
+    model_generation_supports_review_tail_context,
     model_generation_uses_exact_timestamps,
+    model_generation_uses_v2o,
     model_generation_uses_v5o,
     normalize_model_generation,
 )
@@ -65,6 +76,9 @@ from .prediction_cache import (
     validate_evaluation_cache_against_history,
     validate_evaluation_cache_file_binding,
     write_evaluation_cache,
+)
+from .profile_store import (
+    V2O_MODEL_IDENTITY_MANIFEST_KEY as PROFILE_V2O_MODEL_IDENTITY_MANIFEST_KEY,
 )
 from .profile_store import ProfileStore
 from .progress import CancelledError, ProgressReporter
@@ -96,6 +110,7 @@ from .rwkv_performance_modes import (
     process_many_uses_gpu,
 )
 from .rwkv_processing import (
+    PROCESS_MANY_THREADS,
     _runtime_constructor_kwargs,
     new_rwkvp_runtime,
     process_review_rows_with_predictions,
@@ -104,12 +119,20 @@ from .rwkv_processing import (
     runtime_process_many_input,
     runtime_process_row_input,
     runtime_uses_exact_timestamps,
+    v2o_revlog_batch,
 )
 from .rwkv_runtime_resources import release_runtime_resources, runtime_is_rust
 from .threading_utils import detach_exception_from_thread
 from .timestamp_context import (
     MILLISECONDS_PER_DAY,
 )
+from .v2o_inputs import (
+    V2oCatalog,
+    V2oCatalogDeltaCache,
+    V2oInputContext,
+    v2o_day_boundary_regroups_reviews,
+)
+from .v2o_runtime import apply_v2o_catalog_delta, rebuild_v2o_with_fallback
 from .v5o_review_rows import V5oInputContext
 from .vendor_bootstrap import (
     DependencyError,
@@ -127,6 +150,21 @@ EVALUATION_CACHE_BINDING_MANIFEST_KEY = "evaluation_cache_binding"
 EVALUATION_CACHE_BINDING_VERSION = 1
 V5O_ROLLOVER_PHASE_MS_MANIFEST_KEY = "v5o_rollover_phase_ms"
 V5O_CATALOG_FINGERPRINT_MANIFEST_KEY = "v5o_catalog_fingerprint"
+# v2o (raw-collection model). These keys are new: the retired, unrelated earlier
+# v2o's ``v2o_rollover_phase_ms`` is never read (v2o goal D5).
+V2O_ROLLOVER_PHASE_MS_MANIFEST_KEY = "v2o_collection_rollover_phase_ms"
+V2O_CATALOG_MANIFEST_KEY = "v2o_catalog"
+V2O_MODEL_IDENTITY_MANIFEST_KEY = PROFILE_V2O_MODEL_IDENTITY_MANIFEST_KEY
+V2O_CATALOG_FILE_NAME = "v2o_catalog.bin"
+V2O_INPUT_SCHEMA = "v2_xabdfhijklmn_card_summaries_166_v1"
+
+
+def _rollover_phase_manifest_key(generation: object) -> str:
+    return (
+        V2O_ROLLOVER_PHASE_MS_MANIFEST_KEY
+        if model_generation_uses_v2o(generation)
+        else V5O_ROLLOVER_PHASE_MS_MANIFEST_KEY
+    )
 
 
 class CheckpointError(RuntimeError):
@@ -145,8 +183,27 @@ class LegacyCheckpointError(CheckpointError):
     pass
 
 
+class UnusableCheckpointError(LegacyCheckpointError):
+    """A part of the checkpoint is missing or damaged: only a rebuild helps.
+
+    Unlike an inconsistent history, there is nothing to continue with, so the
+    user is offered a rebuild and no "Continue Anyway". The message says what
+    is wrong.
+    """
+
+
 class InconsistentCheckpointError(CheckpointError):
     pass
+
+
+class DayBoundaryChangedError(InconsistentCheckpointError):
+    """Anki's start of day moved and some reviews now fall on another day (v2o).
+
+    A v2o checkpoint counts days from the boundary it was built with. v1 asks
+    for a rebuild when a moved boundary changes the day of a processed review;
+    v2o does the same. The history itself is unchanged, so the user may also
+    continue with the old boundary, as v1 allows.
+    """
 
 
 class StaleCheckpointDataError(InconsistentCheckpointError):
@@ -155,6 +212,17 @@ class StaleCheckpointDataError(InconsistentCheckpointError):
 
 class CheckpointCacheBindingError(StaleCheckpointDataError):
     """A bound cache changed or no longer belongs to its checkpoint."""
+
+
+class ContinuedCheckpointError(CheckpointError):
+    """RWKV-SRS refused a prediction on a checkpoint continued without a rebuild.
+
+    After "Continue Anyway" the history the add-on reads and the state can
+    disagree. For v2o, a card whose learning step was synced in late can be
+    predicted according to the collection, and the state never saw that step.
+    Only a rebuild ends this, so the user is offered one. The message keeps
+    RWKV-SRS's reason.
+    """
 
 
 class CheckpointBusyError(CheckpointError):
@@ -256,7 +324,7 @@ class ScopedLivePredictionSession:
             return_curves=calculate_curves,
         )
         if calculate_curves:
-            self._lease._remember_undoable_curve(int(review_row["card_id"]), curve)
+            self._lease._remember_undoable_curve(_live_row_card_id(review_row), curve)
         return prediction, curve
 
     def benchmark_process_answer(self, review_row: dict[str, Any]) -> float:
@@ -284,6 +352,8 @@ class ScopedLivePredictionSession:
 
         calculate_curves = self._lease.calculate_curves
 
+        card_id = _live_row_card_id(review_row)
+
         def process_and_exclude(live):
             result = self._process_answer_on_runtime(
                 live,
@@ -291,7 +361,7 @@ class ScopedLivePredictionSession:
                 requeue_after_prediction=True,
                 return_curves=calculate_curves,
             )
-            live.exclude_card(int(review_row["card_id"]))
+            live.exclude_card(card_id)
             return result
 
         result = self._call(process_and_exclude)
@@ -300,7 +370,7 @@ class ScopedLivePredictionSession:
             return_curves=calculate_curves,
         )
         if calculate_curves:
-            self._lease._remember_undoable_curve(int(review_row["card_id"]), curve)
+            self._lease._remember_undoable_curve(_live_row_card_id(review_row), curve)
         return prediction, curve
 
     def _process_answer_on_runtime(self, live, row, **kwargs):
@@ -481,7 +551,7 @@ class ScopedRuntimeLease:
 
     @property
     def input_context(self) -> RuntimeInputContext | None:
-        """Expose the checkpoint-bound exact-timestamp context (V5)."""
+        """Expose the checkpoint-bound exact-timestamp context (v5o)."""
 
         return self._manager._input_context
 
@@ -493,6 +563,15 @@ class ScopedRuntimeLease:
     @property
     def predict_many_progress_chunk_size(self) -> int:
         return self._manager.predict_many_progress_chunk_size
+
+    def prediction_available(self, card_id: Any) -> bool:
+        """Whether the loaded generation can predict this card at all.
+
+        Metadata only, like ``contains_card``. Scans use it to tell a card
+        without any prediction (v2o before a learning step) from an invalid one.
+        """
+
+        return self._manager.prediction_available(card_id)
 
     def contains_card(self, card_id: int) -> bool:
         """Return whether this lease loaded the card's entity scope.
@@ -795,6 +874,16 @@ class ScopedRuntimeLease:
             self.close()
 
 
+def _live_row_card_id(row: Mapping[str, Any]) -> int:
+    """The card of a Live answer row, already converted to native input or not.
+
+    The coordinator hands over native process rows; v2o's are raw revlog rows,
+    which name the card ``cid`` (v2o goal D6).
+    """
+
+    return int(row["card_id"] if "card_id" in row else row["cid"])
+
+
 class _RuntimeWorker:
     def __init__(self) -> None:
         self._queue: queue.Queue[object] = queue.Queue()
@@ -889,6 +978,10 @@ class _DurableCheckpointWrite:
     rollover_phase_ms: int | None
     v5o_catalog_fingerprint: str | None = None
     snapshot_store: ProfileStore | None = None
+    # v2o: the catalog applied to this state (durable sidecar) and its model
+    # identity binding (v2o goal D5, D8).
+    v2o_catalog: bytes | None = None
+    v2o_model_identity: Mapping[str, Any] | None = None
 
 
 class RWKVCheckpointManager:
@@ -946,7 +1039,13 @@ class RWKVCheckpointManager:
             model_id,
             self.model_generation,
             self._prediction_cache_specs,
-            self.filtered_review_normalization_policy,
+            # A generation that never applies the profile's interpretation
+            # (v2o reads raw rows) records that none was applied.
+            (
+                self.filtered_review_normalization_policy
+                if model_generation_supports_filtered_review_normalization(self.model_generation)
+                else FilteredReviewNormalizationPolicy.disabled()
+            ),
             self.exclude_deleted_card_revlogs,
             state_precision=self.state_precision,
         )
@@ -967,6 +1066,16 @@ class RWKVCheckpointManager:
         self._latest_curves_complete = False
         self._review_data_cache: ReviewData | None = None
         self._input_context: RuntimeInputContext | None = None
+        # The collection's current start of day, as a phase. The input context
+        # carries the checkpoint's saved one once a checkpoint exists (D9).
+        self._collection_rollover_phase_ms: int | None = None
+        # v2o: the catalog applied to the loaded runtime (D8), and the durable
+        # catalog sidecar's cache keyed by its manifest binding.
+        self._v2o_applied_catalog: V2oCatalog | None = None
+        self._v2o_catalog_deltas = V2oCatalogDeltaCache()
+        self._v2o_durable_catalog_cache: tuple[str, str, V2oCatalog] | None = None
+        # The context built from the remembered history (see _input_context_from).
+        self._v2o_context_source: tuple[ReviewData, V2oInputContext] | None = None
         self._review_data_cache_last_review_id: int | None = None
         self._review_data_cache_latest_collection_review_id: int | None = None
         self._review_data_cache_collection_revision: CollectionRevision | None = None
@@ -1052,7 +1161,11 @@ class RWKVCheckpointManager:
     def set_exclude_deleted_card_revlogs(self, exclude: bool) -> None:
         """Change the history policy and discard data loaded under the old policy."""
 
-        normalized = bool(exclude) or model_generation_uses_v5o(self.model_generation)
+        # F1 (v2o goal): only a generation without deleted-card history support
+        # is forced to exclude it; v5o-a and v2o honour the user's setting.
+        normalized = bool(exclude) or not model_generation_capabilities(
+            self.model_generation
+        ).deleted_card_history
         if normalized == self.exclude_deleted_card_revlogs:
             return
         if self.runtime_scope_active:
@@ -1135,6 +1248,75 @@ class RWKVCheckpointManager:
             return max(0, int(value))
         except (TypeError, ValueError):
             return 0
+
+    def _runtime_pending_start(self, runtime: Any, rows: Sequence[Mapping[str, Any]]) -> int:
+        return self._pending_start(
+            rows,
+            processed_count=int(getattr(runtime, "processed_review_count", 0)),
+            last_review_id=getattr(runtime, "last_review_id", None),
+        )
+
+    def _v2o_history_is_continued_inconsistent(self) -> bool:
+        """A v2o checkpoint kept in use although its history changed (D22, D34).
+
+        Its review rows changed, its start of day moved, or a card with
+        processed reviews was moved, deleted or given another preset.
+        """
+
+        return (
+            model_generation_uses_v2o(self.model_generation)
+            and self.store.checkpoint_status() == "invalid"
+        )
+
+    def _v2o_day_boundary_regrouped_reviews(self, rows: Sequence[Mapping[str, Any]]) -> bool:
+        """v1's rule for a moved start of day, applied to a v2o checkpoint (D29)."""
+
+        current = self._collection_rollover_phase_ms
+        if current is None or not model_generation_uses_v2o(self.model_generation):
+            return False
+        saved = _rollover_phase_from_manifest(self.store.manifest(), self.model_generation)
+        if saved is None or saved == current:
+            return False
+        return v2o_day_boundary_regroups_reviews(
+            rows, saved_phase_ms=saved, current_phase_ms=current,
+        )
+
+    @contextmanager
+    def _v2o_continued_checkpoint_refusals(self) -> Iterator[None]:
+        """Name the cause when RWKV-SRS refuses a prediction after "Continue Anyway"."""
+
+        try:
+            yield
+        except ValueError as exc:
+            if not self._v2o_history_is_continued_inconsistent():
+                raise
+            raise ContinuedCheckpointError(
+                "The RWKV checkpoint was continued without a rebuild and no longer matches "
+                f"the review history, so it cannot answer this request ({exc})."
+            ) from exc
+
+    def _pending_start(
+        self,
+        rows: Sequence[Mapping[str, Any]],
+        *,
+        processed_count: int,
+        last_review_id: Any,
+    ) -> int:
+        """Index of the first row the state has not processed.
+
+        A consistent history continues its checkpoint by position. A v2o
+        checkpoint the user keeps using after its history changed continues by
+        id: every row newer than the last processed one. By position, rows
+        removed from the history would hide as many new reviews, and rows
+        inserted into it would send processed rows again, which RWKV-SRS
+        refuses (its D35).
+        """
+
+        position = min(max(0, int(processed_count)), len(rows))
+        last_id = _optional_int(last_review_id)
+        if last_id is None or not self._v2o_history_is_continued_inconsistent():
+            return position
+        return bisect_right(rows, last_id, key=lambda row: int(row["review_id"]))
 
     def current_last_review_id(self) -> int | None:
         if self._runtime is not None:
@@ -1337,12 +1519,13 @@ class RWKVCheckpointManager:
     ) -> None:
         self._review_data_cache = review_data
         if model_generation_uses_exact_timestamps(self.model_generation):
-            current_context = input_context_for_generation(review_data, self.model_generation)
+            current_context = self._input_context_from(review_data)
             durable_phase = (
                 _rollover_phase_from_manifest(self.store.manifest(), self.model_generation)
                 if self.store.active_checkpoint_path() is not None
                 else None
             )
+            self._collection_rollover_phase_ms = int(current_context.rollover_phase_ms)
             self._input_context = replace(
                 current_context,
                 rollover_phase_ms=(
@@ -1350,6 +1533,7 @@ class RWKVCheckpointManager:
                 ),
             )
         else:
+            self._collection_rollover_phase_ms = None
             self._input_context = None
         self._review_data_cache_collection_revision = None
         self._review_data_cache_last_review_id = _last_review_id_from_rows(review_data.rows)
@@ -1358,6 +1542,28 @@ class RWKVCheckpointManager:
             if latest_collection_review_id is not None
             else self._review_data_cache_last_review_id
         )
+
+    def _input_context_from(self, review_data: ReviewData) -> RuntimeInputContext | None:
+        """The generation's input context for ``review_data``.
+
+        Every operation primes the manager with its history, changed or not.
+        v2o's catalog and availability mirror take a pass over every card and
+        every row, so they are built once per history object. Each caller gets
+        its own mirror: a Live Session advances and reverts it as answers and
+        undos happen.
+        """
+
+        source = self._v2o_context_source
+        if source is not None and source[0] is review_data:
+            context = source[1]
+        else:
+            context = input_context_for_generation(review_data, self.model_generation)
+            self._v2o_context_source = (
+                (review_data, context) if isinstance(context, V2oInputContext) else None
+            )
+        if isinstance(context, V2oInputContext):
+            return replace(context, availability=context.availability.copy())
+        return context
 
     def remember_review_data_collection_revision(
         self,
@@ -1379,8 +1585,8 @@ class RWKVCheckpointManager:
         returns ``False`` and lets the caller rebuild complete Python history.
         """
 
-        if model_generation_uses_v5o(self.model_generation):
-            # V1's virtual-prefix cache has no retained-history provenance.
+        if not model_generation_supports_review_tail_context(self.model_generation):
+            # v1's virtual-prefix cache has no v5o/v2o provenance or catalog.
             return False
         manifest = self.store.manifest()
         if (
@@ -1427,10 +1633,10 @@ class RWKVCheckpointManager:
         review_data: ReviewData,
         collection_revision: CollectionRevision,
     ) -> None:
-        """Persist V1's disposable cold-tail context for verified complete rows."""
+        """Persist v1's disposable cold-tail context for verified complete rows."""
 
-        if model_generation_uses_v5o(self.model_generation):
-            # This V1 cache omits V5 provenance/catalog bindings and is never
+        if not model_generation_supports_review_tail_context(self.model_generation):
+            # This v1 cache omits v5o/v2o provenance/catalog bindings and is never
             # accepted by its loader. Skip both writing and deferred-save
             # queuing; in-memory revision/history proofs remain independent.
             return
@@ -1513,7 +1719,9 @@ class RWKVCheckpointManager:
             self.state_precision,
             manifest.get("exclude_deleted_card_revlogs"),
             self.exclude_deleted_card_revlogs,
-            manifest.get(V5O_ROLLOVER_PHASE_MS_MANIFEST_KEY),
+            manifest.get(_rollover_phase_manifest_key(self.model_generation)),
+            json.dumps(manifest.get(V2O_CATALOG_MANIFEST_KEY), sort_keys=True),
+            json.dumps(manifest.get(V2O_MODEL_IDENTITY_MANIFEST_KEY), sort_keys=True),
             manifest.get(FILTERED_REVIEW_NORMALIZATION_MANIFEST_KEY),
             tuple(sorted(self.filtered_review_normalization_policy.semantic_signature().items())),
             manifest.get("processed_review_count"),
@@ -1606,6 +1814,7 @@ class RWKVCheckpointManager:
         force_save: bool = False,
         check_consistency: bool = True,
         gpu_prediction_math: str | None = None,
+        predictions_only: bool = False,
     ) -> tuple[ScopedRuntimeLease, CheckpointResult]:
         """Load requested identities, or the complete state, for one operation.
 
@@ -1616,6 +1825,11 @@ class RWKVCheckpointManager:
         identities required to replay the pending review tail.
         ``gpu_prediction_math`` overrides arithmetic for this lease only (for
         strict comparisons); it never changes stored state or manager settings.
+        ``predictions_only`` promises that the lease processes no answer after
+        it opens. Scoped cards that cannot be predicted at all (v2o before a
+        card's first learning step) are then left out: no recurrent state is
+        read for them, so a card the checkpoint has never seen does not force
+        the complete state.
         """
 
         if gpu_prediction_math is not None and (
@@ -1632,13 +1846,18 @@ class RWKVCheckpointManager:
             self._scope_gpu_prediction_math = gpu_prediction_math
             self._runtime_operation_rows = rows
             try:
+                scope = requested_cards
+                if predictions_only and scope is not None:
+                    scope = [
+                        card for card in scope if self.prediction_available(card["card_id"])
+                    ]
                 result = self._ensure_ready_for_prediction_impl(
                     rows,
                     progress,
                     allow_inconsistent=allow_inconsistent,
                     force_save=force_save,
                     check_consistency=check_consistency,
-                    scope_cards=requested_cards,
+                    scope_cards=scope,
                 )
                 return result
             except BaseException:
@@ -1755,6 +1974,10 @@ class RWKVCheckpointManager:
             # Retained-catalog replacement must leave the old durable state
             # authoritative until the complete replacement can be published.
             partial_on_cancel = False
+        if model_generation_uses_v2o(self.model_generation):
+            # A v2o snapshot replay is one atomic native call (D18): there is
+            # no partial prefix to keep, and the old durable state stays valid.
+            partial_on_cancel = False
         self._release_loaded_runtime()
         previous_input_context = self._input_context
         if model_generation_uses_exact_timestamps(self.model_generation):
@@ -1762,9 +1985,7 @@ class RWKVCheckpointManager:
             # timezone/rollover setting may establish a new canonical phase.
             if self._review_data_cache is None:
                 raise CheckpointError("This generation requires review context before rebuilding.")
-            self._input_context = input_context_for_generation(
-                self._review_data_cache, self.model_generation
-            )
+            self._input_context = self._input_context_from(self._review_data_cache)
         runtime = None
         try:
             runtime = new_rwkvp_runtime(
@@ -1791,17 +2012,20 @@ class RWKVCheckpointManager:
         prediction_records = PredictionRecordSet.empty()
         latest_curves_by_card: dict[int, Any] | None = {} if self.calculate_curves else None
         try:
-            prediction_records = process_review_rows_with_predictions(
-                runtime,
-                rows,
-                progress,
-                label="Processing review history...",
-                record_set=prediction_records,
-                latest_curves_by_card=latest_curves_by_card,
-                process_many_mode=self.process_many_mode,
-                calculate_curves=self.calculate_curves,
-                input_context=self._input_context,
-            )
+            if isinstance(self._input_context, V2oInputContext):
+                prediction_records = self._rebuild_v2o_runtime(runtime, rows, progress)
+            else:
+                prediction_records = process_review_rows_with_predictions(
+                    runtime,
+                    rows,
+                    progress,
+                    label="Processing review history...",
+                    record_set=prediction_records,
+                    latest_curves_by_card=latest_curves_by_card,
+                    process_many_mode=self.process_many_mode,
+                    calculate_curves=self.calculate_curves,
+                    input_context=self._input_context,
+                )
             check_cancelled = getattr(progress, "check_cancelled", None)
             if check_cancelled is not None:
                 check_cancelled()
@@ -1846,6 +2070,147 @@ class RWKVCheckpointManager:
             self._release_rebuild_runtime(runtime)
             self._input_context = previous_input_context
             raise
+
+    def _rebuild_v2o_runtime(
+        self,
+        runtime: Any,
+        rows: list[dict[str, Any]],
+        progress: ProgressReporter,
+    ) -> PredictionRecordSet:
+        """Snapshot-replay the complete collection into a new v2o runtime (D18)."""
+
+        context = self._require_input_context()
+        if not isinstance(context, V2oInputContext):
+            raise CheckpointError("v2o requires its raw-collection input context.")
+        check_cancelled = getattr(progress, "check_cancelled", None)
+        if check_cancelled is not None:
+            check_cancelled()
+        progress.update(0, 1, "Rebuilding v2o state from the complete review history")
+        records = rebuild_v2o_with_fallback(
+            runtime, rows, context,
+            use_gpu=process_many_uses_gpu(self.process_many_mode),
+            num_threads=PROCESS_MANY_THREADS,
+        )
+        self._v2o_applied_catalog = context.catalog
+        progress.update(1, 1, "Rebuilt v2o state from the complete review history")
+        return records
+
+    def _v2o_catalog_bytes_for_save(self) -> bytes | None:
+        if not model_generation_uses_v2o(self.model_generation):
+            return None
+        catalog = self._v2o_applied_catalog
+        if catalog is None:
+            catalog = self._v2o_durable_catalog()
+        if catalog is None:
+            raise CheckpointError("The applied v2o catalog is unknown; reload review history.")
+        return catalog.to_bytes()
+
+    def _v2o_model_identity(self) -> dict[str, Any] | None:
+        if not model_generation_uses_v2o(self.model_generation):
+            return None
+        return v2o_model_identity(self.model_id)
+
+    def _v2o_durable_catalog(self) -> V2oCatalog | None:
+        """The catalog bound to the active durable v2o checkpoint, verified."""
+
+        if not model_generation_uses_v2o(self.model_generation):
+            return None
+        checkpoint_path = self.store.active_checkpoint_path()
+        if checkpoint_path is None:
+            return None
+        binding = self.store.manifest().get(V2O_CATALOG_MANIFEST_KEY)
+        key = (str(checkpoint_path), json.dumps(binding, sort_keys=True))
+        cached = self._v2o_durable_catalog_cache
+        if cached is not None and cached[:2] == key:
+            return cached[2]
+        catalog = read_v2o_catalog_sidecar(checkpoint_path, binding)
+        self._v2o_durable_catalog_cache = (*key, catalog)
+        return catalog
+
+    def _v2o_sync_catalog(self, runtime: Any, *, deletions: bool) -> None:
+        """Apply v2o catalog upserts (before a tail) or deletions (after it), D8."""
+
+        if not model_generation_uses_v2o(self.model_generation):
+            return
+        context = self._require_input_context()
+        if not isinstance(context, V2oInputContext):
+            raise CheckpointError("v2o requires its raw-collection input context.")
+        applied = self._v2o_applied_catalog
+        if applied is None:
+            applied = self._v2o_durable_catalog() or V2oCatalog({}, {})
+        delta = self._v2o_catalog_deltas.delta(applied, context.catalog)
+        part = delta.deletions if deletions else delta.upserts
+        if part.is_empty:
+            self._v2o_applied_catalog = applied
+            return
+        apply_v2o_catalog_delta(runtime, part)
+        updated = applied.applying(part)
+        self._v2o_applied_catalog = updated
+        # The other part is all that is left between the two catalogs now.
+        self._v2o_catalog_deltas.remember(
+            updated, context.catalog, delta.upserts if deletions else delta.deletions
+        )
+
+    def _v2o_scope_cards(
+        self, cards: list[dict[str, Any]] | None,
+    ) -> list[dict[str, Any]] | None:
+        """v2o selective loads take card IDs; other routes need the full state.
+
+        RWKV-SRS resolves a selective scope from the checkpoint's own catalog and
+        refuses v2o work that routes to recurrent state outside it. So a scope
+        stays selective only while every scoped card is known to the durable
+        catalog and still routes as it did there: the same note and home deck,
+        and the same preset for that deck. Otherwise the lease loads the
+        complete state and saves it, so later leases are selective again (D8).
+        That covers a card first reviewed after the last save, a card moved to
+        another deck, a deck whose preset changed, and a deleted card's row with
+        deleted-card history on. A card that left the collection keeps its
+        durable route (RWKV-SRS D33). When the card has processed reviews, such
+        a change also fails the history check (goal D34), so it gets here only
+        after the user continued, and a continued checkpoint is not saved: its
+        leases load the complete state until a rebuild.
+        """
+
+        if cards is None:
+            return None
+        durable = self._v2o_durable_catalog()
+        context = self._require_input_context()
+        if durable is None or not isinstance(context, V2oInputContext):
+            return None
+        current = context.catalog
+        selected: dict[int, None] = {}
+        for row in cards:
+            card_id = int(row["card_id"])
+            durable_card = durable.cards.get(card_id)
+            if durable_card is None or current.cards.get(card_id, durable_card) != durable_card:
+                return None
+            deck = current.decks.get(durable_card[1])
+            if deck is not None:
+                durable_deck = durable.decks.get(durable_card[1])
+                if durable_deck is None or durable_deck[0] != deck[0]:
+                    return None
+            selected[card_id] = None
+        return [{"card_id": card_id} for card_id in selected]
+
+    def _v2o_scope_requires_full_state(self, cards: list[dict[str, Any]] | None) -> bool:
+        if not model_generation_uses_v2o(self.model_generation) or cards is None:
+            return False
+        return self._v2o_scope_cards(cards) is None
+
+    def _v2o_catalog_save_restores_selective_scope(
+        self, cards: list[dict[str, Any]] | None,
+    ) -> bool:
+        """Whether saving the applied catalog would let ``cards`` load selectively.
+
+        True while the scope needs the complete state and the loaded runtime's
+        catalog is newer than the durable one. Once that catalog is saved, a
+        scope that still needs the complete state gains nothing from a save.
+        """
+
+        if not self._v2o_scope_requires_full_state(cards):
+            return False
+        applied = self._v2o_applied_catalog
+        return applied is not None and applied != self._v2o_durable_catalog()
 
     def _release_rebuild_runtime(
         self,
@@ -1951,13 +2316,16 @@ class RWKVCheckpointManager:
                         input_context=self._input_context,
                         model_generation=self.model_generation,
                     )
-            if not consistent:
+            day_boundary_moved = consistent and self._v2o_day_boundary_regrouped_reviews(rows)
+            if not consistent or day_boundary_moved:
                 self._invalidate_history_verification()
                 self._durable_writer.write_manifest(
                     runtime,
                     "invalid",
                     durable_checkpoint_path,
                 )
+                if day_boundary_moved:
+                    raise DayBoundaryChangedError(_DAY_BOUNDARY_CHANGED_MESSAGE)
                 raise InconsistentCheckpointError(
                     "The loaded RWKV checkpoint is inconsistent with the current review "
                     "history. Rebuild it before relying on predictions."
@@ -1990,12 +2358,19 @@ class RWKVCheckpointManager:
                     backend="rust"
                 )
             except DependencyError:
+                check_checkpoint_history = None
+            if check_checkpoint_history is None:
                 # Preserve compatibility with test doubles and an older staged
-                # dependency. Current release bundles always take the native path.
+                # dependency. Current bundles always take the native path. v2o
+                # has no other: this raises for it.
                 consistency_rows = self._checkpoint_consistency_rows(metadata, rows)
                 consistent = checkpoint_history_is_consistent(metadata, consistency_rows)
             else:
-                if metadata.model_version in {"v5o"}:
+                catalog_tables: dict[str, Any] = {}
+                if metadata.model_version == "v2o":
+                    consistency_input = v2o_revlog_batch(rows)
+                    catalog_tables = _v2o_history_check_tables(self._require_input_context())
+                elif metadata.model_version in {"v5o"}:
                     context = self._require_input_context()
                     batch_type = require_rwkv_v5o_review_batch(backend="rust")
                     consistency_input = batch_type.from_columns(
@@ -2009,17 +2384,21 @@ class RWKVCheckpointManager:
                     check_checkpoint_history(
                         checkpoint_path,
                         consistency_input,
+                        **catalog_tables,
                     )
                 )
         except CheckpointMetadataError as exc:
             raise CheckpointError(str(exc)) from exc
         except (TypeError, ValueError) as exc:
             raise CheckpointError(str(exc)) from exc
-        if not consistent:
+        day_boundary_moved = consistent and self._v2o_day_boundary_regrouped_reviews(rows)
+        if not consistent or day_boundary_moved:
             self._invalidate_history_verification()
             manifest = self.store.manifest()
             manifest["status"] = "invalid"
             self.store.write_manifest(manifest)
+            if day_boundary_moved:
+                raise DayBoundaryChangedError(_DAY_BOUNDARY_CHANGED_MESSAGE)
             raise InconsistentCheckpointError(
                 "The durable RWKV checkpoint history fingerprint is inconsistent "
                 "with the current review history. Rebuild it before relying on "
@@ -2053,7 +2432,11 @@ class RWKVCheckpointManager:
         runtime_cards = _runtime_scope_cards(
             rows,
             scope_cards,
-            durable_processed_count=self._manifest_processed_review_count(),
+            pending_start=self._pending_start(
+                rows,
+                processed_count=self._manifest_processed_review_count(),
+                last_review_id=self.store.manifest().get("last_review_id"),
+            ),
         )
         runtime = self._load_runtime(
             progress,
@@ -2063,7 +2446,7 @@ class RWKVCheckpointManager:
             actual_scope_cards = _runtime_scope_cards(
                 rows,
                 scope_cards,
-                durable_processed_count=int(getattr(runtime, "processed_review_count", 0)),
+                pending_start=self._runtime_pending_start(runtime, rows),
             )
             if _scope_key(actual_scope_cards) != _scope_key(runtime_cards):
                 runtime_cards = actual_scope_cards
@@ -2072,6 +2455,7 @@ class RWKVCheckpointManager:
                     cards=runtime_cards,
                 )
         durable_checkpoint_path = self.store.active_checkpoint_path()
+        day_boundary_moved = False
         if check_consistency:
             if self._history_verification_is_current(rows):
                 update_checkpoint_consistency(
@@ -2103,6 +2487,11 @@ class RWKVCheckpointManager:
                             input_context=self._input_context,
                             model_generation=self.model_generation,
                         )
+                if consistent and self._v2o_day_boundary_regrouped_reviews(rows):
+                    # The history is intact; the days it is counted in are not
+                    # Anki's any more. v1 asks for a rebuild here, so v2o does.
+                    consistent = False
+                    day_boundary_moved = True
         else:
             if not self._checkpoint_lineage_is_current():
                 raise CheckpointError(
@@ -2116,6 +2505,8 @@ class RWKVCheckpointManager:
             acknowledged = bool(manifest.get("inconsistent_acknowledged"))
             self._durable_writer.write_manifest(runtime, "invalid", durable_checkpoint_path)
             if not (allow_inconsistent or acknowledged):
+                if day_boundary_moved:
+                    raise DayBoundaryChangedError(_DAY_BOUNDARY_CHANGED_MESSAGE)
                 raise InconsistentCheckpointError(
                     "The loaded RWKV checkpoint is inconsistent with the current "
                     "review history. Rebuild it, or acknowledge the inconsistency "
@@ -2132,7 +2523,7 @@ class RWKVCheckpointManager:
                     else "Verified checkpoint-bound RWKV evaluation data"
                 ),
             )
-        pending = rows[int(getattr(runtime, "processed_review_count", 0)) :]
+        pending = rows[self._runtime_pending_start(runtime, rows) :]
         pending_card_ids = {int(row["card_id"]) for row in pending}
         if self.calculate_curves and pending_card_ids:
             update_checkpoint_curve_data(progress, "Loading cached RWKV curve data")
@@ -2161,19 +2552,43 @@ class RWKVCheckpointManager:
             )
             durable_checkpoint_path = self.store.active_checkpoint_path()
             was_partial = self.store.checkpoint_status() == "partial"
-            pending = rows[int(getattr(runtime, "processed_review_count", 0)) :]
+            pending = rows[self._runtime_pending_start(runtime, rows) :]
             pending_card_ids = {int(row["card_id"]) for row in pending}
             if self.calculate_curves and pending_card_ids:
                 update_checkpoint_curve_data(progress, "Loading cached RWKV curve data")
                 self._ensure_latest_curves_loaded(rows, card_ids=pending_card_ids)
 
+        # D8: catalog upserts before the tail (so new cards exist before their
+        # first answer, and moves apply to later rows and queries), deletions
+        # after it (tail reviews of a later-deleted card happened while present).
+        self._v2o_sync_catalog(runtime, deletions=False)
+        # A scope whose cards changed routes loaded the complete state. Saving
+        # the catalog applied above lets later leases load selectively again.
+        # A continued inconsistent checkpoint cannot be saved (its evaluation
+        # cache no longer matches the history), so it gets neither of v2o's own
+        # saves and loads the complete state for such scopes until a rebuild.
+        v2o_can_save = not self._v2o_history_is_continued_inconsistent()
+        v2o_catalog_save = v2o_can_save and self._v2o_catalog_save_restores_selective_scope(
+            runtime_cards
+        )
         if pending:
             start_count = int(getattr(runtime, "processed_review_count", 0))
             unsaved_count = len(self._unsaved_prediction_records.immediate_predictions)
             durable_prefix_count = start_count - unsaved_count
             processed_since_save = unsaved_count + len(pending)
             should_save = (
-                force_save or processed_since_save >= self.checkpoint_save_interval or was_partial
+                force_save
+                or processed_since_save >= self.checkpoint_save_interval
+                or was_partial
+                # A v2o tail with identities unknown to the durable catalog needs
+                # the full state; saving it lets later leases stay selective.
+                or (
+                    v2o_can_save
+                    and self._v2o_scope_requires_full_state(
+                        [{"card_id": int(row["card_id"])} for row in pending]
+                    )
+                )
+                or v2o_catalog_save
             )
             if should_save and self.calculate_curves:
                 progress.update(0, 1, "Preparing cached evaluation data for save")
@@ -2186,6 +2601,7 @@ class RWKVCheckpointManager:
 
             prediction_records = self._process_pending(runtime, pending, progress)
             self._remember_runtime_metadata(runtime)
+            self._v2o_sync_catalog(runtime, deletions=True)
             if should_save:
                 full_prediction_records = PredictionRecordSet.combine(
                     prefix_records,
@@ -2204,6 +2620,11 @@ class RWKVCheckpointManager:
             else:
                 self._runtime_dirty = True
                 self._unsaved_prediction_records.extend(prediction_records)
+        else:
+            self._v2o_sync_catalog(runtime, deletions=True)
+            if v2o_catalog_save:
+                self._runtime_dirty = True
+                force_save = True
 
         if force_save and self._runtime_dirty:
             start_count = int(getattr(runtime, "processed_review_count", 0))
@@ -2325,8 +2746,10 @@ class RWKVCheckpointManager:
         *,
         return_curves: bool,
     ) -> tuple[float | None, Any | None]:
-        if model_generation_uses_v5o(self.model_generation):
-            raise ValueError("Behavior Lab is unavailable for V5.")
+        if not model_generation_supports_behavior_lab(self.model_generation):
+            raise ValueError(
+                f"Behavior Lab is unavailable for {model_generation_label(self.model_generation)}."
+            )
         if self._runtime is None:
             raise MissingCheckpointError("No RWKV runtime is loaded.")
         process_row = runtime_process_row_input(
@@ -2352,8 +2775,10 @@ class RWKVCheckpointManager:
         self,
         rows: list[dict[str, Any]],
     ) -> list[float]:
-        if model_generation_uses_v5o(self.model_generation):
-            raise ValueError("Behavior Lab is unavailable for V5.")
+        if not model_generation_supports_behavior_lab(self.model_generation):
+            raise ValueError(
+                f"Behavior Lab is unavailable for {model_generation_label(self.model_generation)}."
+            )
         if self._runtime is None:
             raise MissingCheckpointError("No RWKV runtime is loaded.")
         if not rows:
@@ -2447,33 +2872,69 @@ class RWKVCheckpointManager:
             raise MissingCheckpointError("No RWKV runtime is loaded.")
         if not rows:
             return []
+        if isinstance(self._input_context, V2oInputContext):
+            # v2o raises for a card without a retained answer (D10). Never send
+            # one: it has no prediction, reported as NaN like other unpredicted
+            # values, and the available rows keep their order.
+            known = self._input_context.availability.available
+            if not known.issuperset([row["card_id"] for row in rows]):
+                available = [
+                    index for index, row in enumerate(rows)
+                    if self._input_context.prediction_available(row["card_id"])
+                ]
+                values = [float("nan")] * len(rows)
+                if available:
+                    predicted = self._predict_many_impl_rows(
+                        [rows[index] for index in available],
+                        batch_size=batch_size, allow_gpu=allow_gpu,
+                    )
+                    for index, value in zip(available, predicted, strict=True):
+                        values[index] = value
+                return values
+        return self._predict_many_impl_rows(rows, batch_size=batch_size, allow_gpu=allow_gpu)
+
+    def prediction_available(self, card_id: Any) -> bool:
+        """Whether the loaded generation can predict this card at all (v2o D10)."""
+
+        if isinstance(self._input_context, V2oInputContext):
+            return self._input_context.prediction_available(card_id)
+        return True
+
+    def _predict_many_impl_rows(
+        self,
+        rows: list[dict[str, Any]],
+        *,
+        batch_size: int | None,
+        allow_gpu: bool = True,
+    ) -> list[float]:
         mode = self._effective_predict_many_mode
-        if predict_many_uses_gpu(mode):
-            if allow_gpu and self._loaded_runtime_gpu_is_ready():
-                # RWKV-SRS owns the recoverability decision. In particular, it
-                # retries only GpuError instances explicitly marked safe for a
-                # CPU retry; caller errors and non-recoverable device failures
-                # must continue to surface instead of being hidden here.
-                return _call_runtime_predict_many(
-                    self._runtime,
-                    rows,
-                    batch_size=batch_size,
-                    mode="gpu",
-                    fallback_mode=PREDICT_MANY_FAST_MODE,
-                    input_context=self._input_context,
-                    model_generation=self.model_generation,
-                )
-            # Small interactive callers may deliberately skip GPU dispatch,
-            # and a failed availability probe has not mutated prediction state.
-            mode = PREDICT_MANY_FAST_MODE
-        return _call_runtime_predict_many(
-            self._runtime,
-            rows,
-            batch_size=batch_size,
-            mode="fast" if predict_many_uses_fast(mode) else "oracle",
-            input_context=self._input_context,
-            model_generation=self.model_generation,
-        )
+        with self._v2o_continued_checkpoint_refusals():
+            if predict_many_uses_gpu(mode):
+                if allow_gpu and self._loaded_runtime_gpu_is_ready():
+                    # RWKV-SRS owns the recoverability decision. In particular, it
+                    # retries only GpuError instances explicitly marked safe for a
+                    # CPU retry; caller errors and non-recoverable device failures
+                    # must continue to surface instead of being hidden here.
+                    return _call_runtime_predict_many(
+                        self._runtime,
+                        rows,
+                        batch_size=batch_size,
+                        mode="gpu",
+                        fallback_mode=PREDICT_MANY_FAST_MODE,
+                        input_context=self._input_context,
+                        model_generation=self.model_generation,
+                    )
+                # Small interactive callers may deliberately skip GPU dispatch,
+                # and a failed availability probe has not mutated prediction state.
+                mode = PREDICT_MANY_FAST_MODE
+            return _call_runtime_predict_many(
+                self._runtime,
+                rows,
+                batch_size=batch_size,
+                mode="fast" if predict_many_uses_fast(mode) else "oracle",
+                input_context=self._input_context,
+                model_generation=self.model_generation,
+            )
 
     def _runtime_live_process_row(
         self,
@@ -2523,20 +2984,20 @@ class RWKVCheckpointManager:
         if runtime_uses_exact_timestamps(runtime, model_generation=self.model_generation):
             if values.get("target_timestamp_seconds") is not None:
                 raise ValueError(
-                    "V5o Live prediction accepts target_timestamp_ms, not target_timestamp_seconds."
+                    "v5o Live prediction accepts target_timestamp_ms, not target_timestamp_seconds."
                 )
             values.pop("target_timestamp_seconds", None)
             if values.get("target_timestamp_ms") is None:
-                raise ValueError("V5o Live prediction requires target_timestamp_ms.")
+                raise ValueError("v5o Live prediction requires target_timestamp_ms.")
             values["rollover_phase_ms"] = self._require_input_context().rollover_phase_ms
         else:
             if values.get("target_timestamp_ms") is not None:
                 raise ValueError(
-                    "V1 Live prediction accepts target_timestamp_seconds, not target_timestamp_ms."
+                    "v1 Live prediction accepts target_timestamp_seconds, not target_timestamp_ms."
                 )
             values.pop("target_timestamp_ms", None)
             if values.get("target_timestamp_seconds") is None:
-                raise ValueError("V1 Live prediction requires target_timestamp_seconds.")
+                raise ValueError("v1 Live prediction requires target_timestamp_seconds.")
         return values
 
     def _effective_predict_many_batch_size(self, batch_size: int | None) -> int | None:
@@ -2706,11 +3167,11 @@ class RWKVCheckpointManager:
         if runtime_uses_exact_timestamps(runtime, model_generation=self.model_generation):
             if initial_target_timestamp_seconds is not None:
                 raise ValueError(
-                    "V5o Live prediction accepts initial_target_timestamp_ms, "
+                    "v5o Live prediction accepts initial_target_timestamp_ms, "
                     "not initial_target_timestamp_seconds."
                 )
             if initial_target_timestamp_ms is None:
-                raise ValueError("V5o Live prediction requires initial_target_timestamp_ms.")
+                raise ValueError("v5o Live prediction requires initial_target_timestamp_ms.")
             target_kwargs: dict[str, Any] = {
                 "initial_target_timestamp_ms": initial_target_timestamp_ms,
                 "initial_rollover_phase_ms": (self._require_input_context().rollover_phase_ms),
@@ -2718,13 +3179,13 @@ class RWKVCheckpointManager:
         else:
             if initial_target_timestamp_ms is not None:
                 raise ValueError(
-                    "V1 Live prediction accepts initial_target_timestamp_seconds, "
+                    "v1 Live prediction accepts initial_target_timestamp_seconds, "
                     "not initial_target_timestamp_ms."
                 )
             if initial_target_timestamp_seconds is None:
-                raise ValueError("V1 Live prediction requires initial_target_timestamp_seconds.")
+                raise ValueError("v1 Live prediction requires initial_target_timestamp_seconds.")
             if initial_rollover_phase_ms is not None:
-                raise ValueError("V1 Live prediction does not accept initial_rollover_phase_ms.")
+                raise ValueError("v1 Live prediction does not accept initial_rollover_phase_ms.")
             target_kwargs = {
                 "initial_target_timestamp_seconds": float(initial_target_timestamp_seconds),
             }
@@ -2754,7 +3215,7 @@ class RWKVCheckpointManager:
             "initial_select_limit": int(initial_select_limit),
             **target_kwargs,
         }
-        if not model_generation_uses_v5o(self.model_generation):
+        if not model_generation_uses_exact_timestamps(self.model_generation):
             kwargs["initial_target_day_offset"] = float(initial_target_day_offset)
         if predict_many_uses_gpu(selected_mode) and not strict_gpu:
             # The native session applies this to construction and every later
@@ -2762,7 +3223,8 @@ class RWKVCheckpointManager:
             # candidate rank and paired undo state.
             kwargs["fallback_mode"] = PREDICT_MANY_FAST_MODE
         seeds = self._runtime_live_candidates(candidates)
-        return factory(seeds, **kwargs)
+        with self._v2o_continued_checkpoint_refusals():
+            return factory(seeds, **kwargs)
 
     def _benchmark_predict_many_impl(
         self,
@@ -2781,14 +3243,15 @@ class RWKVCheckpointManager:
             raise RuntimeError(f"GPU predict_many speed test is unavailable: {reason}")
         if normalized_mode == "gpu":
             self._require_benchmark_gpu_math()
-        return _call_runtime_predict_many(
-            self._runtime,
-            rows,
-            batch_size=_positive_optional_int(batch_size),
-            mode=normalized_mode,
-            input_context=self._input_context,
-            model_generation=self.model_generation,
-        )
+        with self._v2o_continued_checkpoint_refusals():
+            return _call_runtime_predict_many(
+                self._runtime,
+                rows,
+                batch_size=_positive_optional_int(batch_size),
+                mode=normalized_mode,
+                input_context=self._input_context,
+                model_generation=self.model_generation,
+            )
 
     def _require_benchmark_gpu_math(self) -> None:
         requested = self._scope_gpu_prediction_math or self.gpu_prediction_math
@@ -3019,6 +3482,7 @@ class RWKVCheckpointManager:
         self._loaded_path = None
         self._loaded_scope_cards = None
         self._loaded_scope_key = None
+        self._v2o_applied_catalog = None
         self._runtime_processed_review_count = None
         self._runtime_last_review_id = None
         self._runtime_dirty = False
@@ -3032,6 +3496,8 @@ class RWKVCheckpointManager:
             self._invalidate_history_verification()
             self._review_data_cache = None
             self._input_context = None
+            self._collection_rollover_phase_ms = None
+            self._v2o_context_source = None
             self._review_data_cache_last_review_id = None
             self._review_data_cache_latest_collection_review_id = None
 
@@ -3044,10 +3510,12 @@ class RWKVCheckpointManager:
         checkpoint_path = self.store.active_checkpoint_path()
         self._require_checkpoint_selection_matches()
         self._require_v5o_catalog_matches()
+        if model_generation_uses_v2o(self.model_generation):
+            cards = self._v2o_scope_cards(cards)
         if cards is not None and isinstance(self._input_context, V5oInputContext):
             catalog = self._input_context.cards
             # Native selective scopes need the retained hierarchy as well as
-            # card IDs, even though V5 query and Live seed rows are ID-only.
+            # card IDs, even though v5o query and Live seed rows are ID-only.
             cards = [
                 {
                     "card_id": int(row["card_id"]),
@@ -3091,6 +3559,7 @@ class RWKVCheckpointManager:
         self._loaded_path = str(checkpoint_path)
         self._loaded_scope_cards = None if cards is None else list(cards)
         self._loaded_scope_key = scope_key
+        self._v2o_applied_catalog = self._v2o_durable_catalog()
         self._remember_runtime_metadata(runtime)
         self._runtime_dirty = False
         self._clear_unsaved_prediction_records()
@@ -3123,6 +3592,9 @@ class RWKVCheckpointManager:
         self._release_loaded_runtime()
         self._runtime = runtime
         self._loaded_path = str(checkpoint_path)
+        # The reloaded state has the durable catalog again, whatever an earlier
+        # catalog sync applied to the runtime it replaces.
+        self._v2o_applied_catalog = self._v2o_durable_catalog()
         self._remember_runtime_metadata(runtime)
         self._runtime_dirty = False
         self._clear_unsaved_prediction_records()
@@ -3196,8 +3668,15 @@ class RWKVCheckpointManager:
                 "This RWKV checkpoint uses the obsolete Rust binary-v1 storage "
                 "format. Rebuild it from Anki's review history before using RWKV."
             )
+        if v2o_checkpoint_predates_catalog_fingerprint(metadata):
+            # RWKV-SRS 0.1.2 refuses to check or load it (its D39 and D42).
+            return (
+                "This RWKV v2o checkpoint was written by an earlier development build and "
+                "does not record the decks and presets its reviews were processed under. "
+                "Rebuild it from Anki's review history before using RWKV."
+            )
         if (
-            metadata.model_version in {"v5o"}
+            metadata.model_version in {"v5o", "v2o"}
             and _rollover_phase_from_manifest(self.store.manifest(), self.model_generation) is None
         ):
             return (
@@ -3207,8 +3686,8 @@ class RWKVCheckpointManager:
         if self._checkpoint_model_reference_requires_rebuild(metadata):
             return (
                 "This RWKV checkpoint's saved model reference is unavailable to "
-                "the bundled Rust runtime. This can happen after the v1/v2 model "
-                "layout migration. Rebuild it from Anki's review history before "
+                "the bundled Rust runtime. This can happen after the add-on's "
+                "model layout changed. Rebuild it from Anki's review history before "
                 "using RWKV."
             )
         return None
@@ -3597,6 +4076,8 @@ class RWKVCheckpointManager:
                 if isinstance(self._input_context, V5oInputContext) else None
             ),
             snapshot_store=staged,
+            v2o_catalog=self._v2o_catalog_bytes_for_save(),
+            v2o_model_identity=self._v2o_model_identity(),
         )
         result = self._durable_writer.result_for(runtime, status, checkpoint_path)
         self._runtime = runtime
@@ -3752,6 +4233,13 @@ class RWKVCheckpointManager:
             if manifest_generation is None
             else manifest_generation == self.model_generation
         )
+        if model_generation_uses_v2o(self.model_generation) and generation_matches:
+            # D5: a v2o slot is trusted only with every current binding; the
+            # retired earlier v2o's manifests never carry them.
+            if manifest.get(V2O_MODEL_IDENTITY_MANIFEST_KEY) != v2o_model_identity(self.model_id):
+                return False
+            if not _v2o_catalog_binding_is_well_formed(manifest.get(V2O_CATALOG_MANIFEST_KEY)):
+                return False
         return (
             manifest.get("state_precision", "fp32") == self.state_precision
             and generation_matches
@@ -3771,6 +4259,10 @@ class RWKVCheckpointManager:
             != self._input_context.catalog_fingerprint()
         ):
             return False
+        if not model_generation_supports_filtered_review_normalization(self.model_generation):
+            # The profile's filtered-review interpretation is not an input of
+            # this generation, so changing it never invalidates its checkpoint.
+            return True
         return checkpoint_policy_matches(
             manifest,
             self.filtered_review_normalization_policy,
@@ -3781,13 +4273,13 @@ class RWKVCheckpointManager:
             return
         context = self._require_input_context()
         if not isinstance(context, V5oInputContext):
-            raise CheckpointError("V5 requires its retained-history catalog before loading state.")
+            raise CheckpointError("v5o requires its retained-history catalog before loading state.")
         manifest = self.store.manifest()
         if self.store.active_checkpoint_path() is not None and (
             manifest.get(V5O_CATALOG_FINGERPRINT_MANIFEST_KEY) != context.catalog_fingerprint()
         ):
             raise InconsistentCheckpointError(
-                "V5's retained card catalog changed or is missing. Rebuild the complete "
+                "v5o's retained card catalog changed or is missing. Rebuild the complete "
                 "checkpoint from current Anki history before using predictions."
             )
 
@@ -3833,7 +4325,16 @@ class RWKVCheckpointManager:
                     input_context=input_context,
                     model_generation=model_generation,
                 )
-            return bool(runtime.check_history_consistency(consistency_input))
+            catalog_tables = (
+                _v2o_history_check_tables(input_context)
+                if model_generation_uses_v2o(
+                    getattr(runtime, "model_version", None) or model_generation
+                )
+                else {}
+            )
+            return bool(
+                runtime.check_history_consistency(consistency_input, **catalog_tables)
+            )
         except Exception:
             return False
 
@@ -3902,6 +4403,12 @@ def write_comparison_checkpoint(
         ),
         v5o_catalog_fingerprint=(
             context.catalog_fingerprint() if isinstance(context, V5oInputContext) else None
+        ),
+        v2o_catalog=(
+            context.catalog.to_bytes() if isinstance(context, V2oInputContext) else None
+        ),
+        v2o_model_identity=(
+            v2o_model_identity(model_id) if isinstance(context, V2oInputContext) else None
         ),
     ))
 
@@ -3985,6 +4492,13 @@ class _DurableCheckpointWriter:
             or fingerprint["last_review_id"] != getattr(write.runtime, "last_review_id", None)
         ):
             raise CheckpointError("Saved checkpoint history does not match its evaluation rows.")
+        v2o_catalog_binding = None
+        if model_generation_uses_v2o(self.model_generation):
+            if write.v2o_catalog is None or write.v2o_model_identity is None:
+                raise CheckpointError("A v2o checkpoint requires its catalog and model identity.")
+            v2o_catalog_binding = _write_v2o_catalog_sidecar(
+                checkpoint_path.parent / V2O_CATALOG_FILE_NAME, write.v2o_catalog,
+            )
         result = writer.write_manifest(
             write.runtime,
             write.status,
@@ -3993,6 +4507,8 @@ class _DurableCheckpointWriter:
             evaluation_cache_written=True,
             rollover_phase_ms=write.rollover_phase_ms,
             v5o_catalog_fingerprint=write.v5o_catalog_fingerprint,
+            v2o_catalog_binding=v2o_catalog_binding,
+            v2o_model_identity=write.v2o_model_identity,
             previous_manifest=self.store.manifest(),
         )
         if self.store.publish_checkpoint_snapshot(staged):
@@ -4013,6 +4529,8 @@ class _DurableCheckpointWriter:
         evaluation_cache_written: bool = False,
         rollover_phase_ms: int | None = None,
         v5o_catalog_fingerprint: str | None = None,
+        v2o_catalog_binding: Mapping[str, Any] | None = None,
+        v2o_model_identity: Mapping[str, Any] | None = None,
         previous_manifest: dict[str, Any] | None = None,
     ) -> CheckpointResult:
         result = self.result_for(runtime, status, checkpoint_path)
@@ -4068,9 +4586,16 @@ class _DurableCheckpointWriter:
                 else _rollover_phase_from_manifest(old_manifest, self.model_generation)
             )
             if rollover_phase_ms is not None:
-                manifest[V5O_ROLLOVER_PHASE_MS_MANIFEST_KEY] = int(
+                manifest[_rollover_phase_manifest_key(self.model_generation)] = int(
                     rollover_phase_ms
                 )
+        if model_generation_uses_v2o(self.model_generation):
+            catalog = v2o_catalog_binding or old_manifest.get(V2O_CATALOG_MANIFEST_KEY)
+            identity = v2o_model_identity or old_manifest.get(V2O_MODEL_IDENTITY_MANIFEST_KEY)
+            if catalog is not None:
+                manifest[V2O_CATALOG_MANIFEST_KEY] = dict(catalog)
+            if identity is not None:
+                manifest[V2O_MODEL_IDENTITY_MANIFEST_KEY] = dict(identity)
         if model_generation_uses_v5o(self.model_generation):
             manifest[V5O_CATALOG_FINGERPRINT_MANIFEST_KEY] = (
                 v5o_catalog_fingerprint or old_manifest.get(V5O_CATALOG_FINGERPRINT_MANIFEST_KEY)
@@ -4188,10 +4713,12 @@ def _runtime_expected_checkpoint_size(
     runtime,
     counts: RustCheckpointIdentityCounts,
 ) -> int | None:
-    if getattr(runtime, "model_version", None) == "v5o":
+    if getattr(runtime, "model_version", None) in {"v5o", "v2o"}:
         # API 76's public facade describes a model-specific helper, but its
-        # native dispatch still rejects V5. Retain the conservative FP32-sized
-        # fallback even for FP16 until upstream exposes a working V5 estimate.
+        # native dispatch still rejects v5o. For v2o RWKV-SRS computes v1's
+        # layout from entity counts that are internal to its state (its D34), so
+        # the result is an estimate. Retain the conservative FP32-sized
+        # fallback even for FP16: a measured v2o FP32 file is 0.98 of it.
         return None
     expected_checkpoint_size = getattr(runtime, "expected_checkpoint_size", None)
     if not callable(expected_checkpoint_size):
@@ -4455,8 +4982,95 @@ def _optional_int(value) -> int | None:
 
 
 
+def _v2o_history_check_tables(context: RuntimeInputContext | None) -> dict[str, Any]:
+    """The collection's cards and decks, for RWKV-SRS's v2o history checks.
+
+    Since RWKV-SRS 0.1.2 a v2o check compares the review rows and also where the
+    collection places each card that has processed reviews: its note, its home
+    deck, that deck's preset and its position among its note's cards. A reviewed
+    card that was moved or deleted, or whose deck changed preset, fails the
+    check, as it does for v1, whose rows carry these IDs. The tables are the
+    ones a rebuild replays (``rebuild_v2o_collection``), and RWKV-SRS refuses a
+    v2o check without them.
+    """
+
+    if not isinstance(context, V2oInputContext):
+        raise CheckpointError("v2o requires its raw-collection input context.")
+    return {"cards": context.catalog.card_rows(), "decks": context.catalog.deck_rows()}
+
+
+def v2o_model_identity(model_id: str) -> dict[str, Any]:
+    """The manifest-level identity binding of one v2o weight set (D5)."""
+
+    return {
+        "model_version": "v2o",
+        "model_id": str(model_id),
+        "artifact_sha256": V2O_MODEL_SHA256.get(str(model_id)),
+        "input_schema": V2O_INPUT_SCHEMA,
+    }
+
+
+def _v2o_catalog_binding_is_well_formed(value: object) -> bool:
+    return (
+        isinstance(value, Mapping)
+        and value.get("file") == V2O_CATALOG_FILE_NAME
+        and isinstance(value.get("sha256"), str)
+        and len(value["sha256"]) == 64
+        and isinstance(value.get("size"), int)
+    )
+
+
+def _write_v2o_catalog_sidecar(path: Path, payload: bytes) -> dict[str, Any]:
+    """Write the applied v2o catalog next to its checkpoint; return its binding."""
+
+    temporary = path.with_name(f".{path.name}.tmp")
+    with temporary.open("wb") as handle:
+        handle.write(payload)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(temporary, path)
+    return {
+        "file": V2O_CATALOG_FILE_NAME,
+        "sha256": hashlib.sha256(payload).hexdigest(),
+        "size": len(payload),
+    }
+
+
+def read_v2o_catalog_sidecar(checkpoint_path: Path | str, binding: object) -> V2oCatalog:
+    """Read and verify the catalog bound to a durable v2o checkpoint.
+
+    Without it the add-on cannot tell which catalog the state was given, so a
+    missing or damaged file leaves only a rebuild (``UnusableCheckpointError``).
+    """
+
+    if not _v2o_catalog_binding_is_well_formed(binding):
+        raise UnusableCheckpointError("This v2o checkpoint has no catalog binding.")
+    path = Path(checkpoint_path).parent / V2O_CATALOG_FILE_NAME
+    try:
+        payload = path.read_bytes()
+    except OSError as exc:
+        raise UnusableCheckpointError("This v2o checkpoint's catalog file is missing.") from exc
+    if len(payload) != binding["size"] or hashlib.sha256(payload).hexdigest() != binding["sha256"]:
+        raise UnusableCheckpointError(
+            "This v2o checkpoint's catalog file does not match its manifest."
+        )
+    try:
+        return V2oCatalog.from_bytes(payload)
+    except ValueError as exc:
+        raise UnusableCheckpointError(
+            f"This v2o checkpoint's catalog file is damaged: {exc}."
+        ) from exc
+
+
+_DAY_BOUNDARY_CHANGED_MESSAGE = (
+    "Anki's start of day changed after this RWKV checkpoint was built, and some reviews "
+    "now fall on a different day. Rebuild the checkpoint, or continue with the old start "
+    "of day."
+)
+
+
 def _rollover_phase_from_manifest(manifest: Mapping[str, Any], generation: str) -> int | None:
-    value = manifest.get(V5O_ROLLOVER_PHASE_MS_MANIFEST_KEY)
+    value = manifest.get(_rollover_phase_manifest_key(generation))
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, int):
@@ -4493,11 +5107,10 @@ def _runtime_scope_cards(
     rows: list[dict[str, Any]],
     requested_cards: list[dict[str, Any]] | None,
     *,
-    durable_processed_count: int,
+    pending_start: int,
 ) -> list[dict[str, Any]] | None:
     if requested_cards is None:
         return None
-    pending_start = min(max(0, int(durable_processed_count)), len(rows))
     return _dedupe_scope_cards((*requested_cards, *rows[pending_start:]))
 
 

@@ -43,7 +43,7 @@ def render_live_comparison_selector(name: str, *, log_loss: bool = False) -> str
         )
     )
     return (
-        '<div class="rwkv-live-comparison-selector">'
+        '<div class="rwkv-switch-pair rwkv-live-comparison-selector">'
         '<span class="rwkv-switch__label">Retention</span>'
         f"{field}</div>"
     )

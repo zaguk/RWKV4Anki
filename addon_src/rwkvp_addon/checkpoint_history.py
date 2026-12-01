@@ -14,7 +14,9 @@ from .review_schema import HISTORY_FINGERPRINT_FIELDS
 
 RUST_CHECKPOINT_MAGIC = b"RWKVPCPUBINCHK1"
 CURRENT_RUST_CHECKPOINT_STORAGE_VERSION = 2
-RECOGNIZED_RUST_CHECKPOINT_STORAGE_VERSIONS = frozenset({1, 2, 3, 4, 5, 6})
+RECOGNIZED_RUST_CHECKPOINT_STORAGE_VERSIONS = frozenset({1, 2, 3, 4, 5, 6, 7, 8})
+# Containers holding FP16 card/note tensors: v1 (5), v5o (6) and v2o (8).
+FP16_RUST_CHECKPOINT_STORAGE_VERSIONS = frozenset({5, 6, 8})
 HISTORY_FINGERPRINT_VERSION = 1
 HISTORY_FINGERPRINT_ALGORITHM = "sha256-chain"
 HISTORY_FINGERPRINT_CANONICALIZATION = "rwkv-p-review-v1"
@@ -34,6 +36,17 @@ V5O_HISTORY_FINGERPRINT_FIELDS = (
     "rollover_phase_ms",
     "rating",
     "is_original_first_review",
+)
+# v2o's fingerprint (version 2, RWKV-SRS 0.1.2) holds two SHA-256 chains: one over
+# the raw revlog rows the state processed and one over the note, deck and preset
+# each of those reviews was processed under. RWKV-SRS computes both natively, so
+# the add-on has no chain of its own for v2o: its history checks always go
+# through RWKV-SRS, with the collection's cards and decks. Version 1, written by
+# development builds before 0.1.2, covered the rows only; RWKV-SRS refuses it.
+V2O_HISTORY_FINGERPRINT_VERSION = 2
+_V2O_NATIVE_CHECK_ONLY = (
+    "A v2o review history is compared by RWKV-SRS, which also compares the "
+    "collection's cards and decks; the add-on has no check of its own for it."
 )
 INITIAL_HISTORY_DIGEST = "0" * 64
 
@@ -70,7 +83,12 @@ class RustCheckpointMetadata:
 
     @property
     def state_precision(self) -> str:
-        return "fp16" if self.storage_version in {5, 6} else "fp32"
+        return "fp16" if self.storage_version in FP16_RUST_CHECKPOINT_STORAGE_VERSIONS else "fp32"
+
+    @property
+    def model_identity(self) -> Mapping[str, Any]:
+        identity = self.values.get("model_identity")
+        return identity if isinstance(identity, Mapping) else {}
 
     @property
     def processed_review_count(self) -> int:
@@ -135,10 +153,26 @@ def read_rust_checkpoint_metadata(path: str | Path) -> RustCheckpointMetadata:
         raise CheckpointMetadataError(
             f"Unexpected Rust checkpoint storage format: {values.get('storage_format')!r}."
         )
-    expected_precision = "fp16" if storage_version in {5, 6} else "fp32"
+    expected_precision = (
+        "fp16" if storage_version in FP16_RUST_CHECKPOINT_STORAGE_VERSIONS else "fp32"
+    )
     if values.get("state_precision", "fp32") != expected_precision:
         raise CheckpointMetadataError("Checkpoint precision differs from its binary container.")
     return RustCheckpointMetadata(storage_version=storage_version, values=values)
+
+
+def v2o_checkpoint_predates_catalog_fingerprint(metadata: RustCheckpointMetadata) -> bool:
+    """Whether a v2o checkpoint was written before RWKV-SRS 0.1.2.
+
+    Such a file records nothing about the notes, decks and presets its reviews
+    were processed under. RWKV-SRS refuses to check or load it and asks for a
+    rebuild. No released add-on wrote one; development bundles did.
+    """
+
+    if metadata.model_version != "v2o":
+        return False
+    fingerprint = metadata.history_fingerprint
+    return fingerprint is None or fingerprint.get("version") != V2O_HISTORY_FINGERPRINT_VERSION
 
 
 def checkpoint_history_is_consistent(
@@ -151,6 +185,8 @@ def checkpoint_history_is_consistent(
             "The checkpoint does not contain a review-history fingerprint."
         )
     model_version = metadata.model_version
+    if model_version == "v2o":
+        raise CheckpointMetadataError(_V2O_NATIVE_CHECK_ONLY)
     _validate_history_fingerprint(expected, model_version=model_version)
     actual = history_fingerprint(
         rows,
@@ -277,7 +313,7 @@ def _v5o_review_bytes(row: Mapping[str, Any]) -> bytes:
     try:
         answer = v5o_answer_input_row(row)
     except (KeyError, TypeError, ValueError, OverflowError) as exc:
-        raise CheckpointMetadataError(f"Invalid V5o fingerprint row: {exc}") from exc
+        raise CheckpointMetadataError(f"Invalid v5o fingerprint row: {exc}") from exc
     result = bytearray(V5O_HISTORY_FINGERPRINT_CANONICALIZATION.encode("ascii"))
     result.extend(struct.pack("<qq", answer["review_id"], answer["card_id"]))
     for field in V5O_OPTIONAL_FIELDS:
@@ -318,6 +354,8 @@ def _canonical_review_value(
 def _history_schema(
     model_version: str,
 ) -> tuple[int, str, tuple[str, ...], frozenset[str], frozenset[str]]:
+    if model_version == "v2o":
+        raise CheckpointMetadataError(_V2O_NATIVE_CHECK_ONLY)
     if model_version == "v5o":
         return (
             V5O_HISTORY_FINGERPRINT_VERSION,

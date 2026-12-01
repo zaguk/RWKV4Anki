@@ -14,6 +14,7 @@ from .constants import (
 )
 from .model_generation import (
     model_generation_uses_exact_timestamps,
+    model_generation_uses_v2o,
     model_generation_uses_v5o,
     normalize_model_generation,
 )
@@ -28,6 +29,13 @@ from .rwkv_performance_modes import (
     process_many_uses_gpu,
 )
 from .rwkv_runtime_resources import release_runtime_resources
+from .v2o_inputs import (
+    pack_v2o_query_rows,
+    pack_v2o_revlog_rows,
+    v2o_live_seed_row,
+    v2o_query_row,
+    v2o_revlog_row,
+)
 from .v5o_review_rows import (
     V5oInputContext,
     v5o_answer_input_row,
@@ -40,18 +48,23 @@ from .vendor_bootstrap import (
     require_rwkv_probability,
     require_rwkv_review_batch,
     require_rwkv_srs,
+    require_rwkv_v2o_review_batch,
     require_rwkv_v5o_review_batch,
     seed_rwkv_srs_torch,
 )
 
 PROCESS_MANY_CHUNK_SIZE = 10_000
-# V5's causal pipeline uses parallel preparation. Bound the shared policy
+# v5o's causal pipeline uses parallel preparation. Bound the shared policy
 # for both supported generations to avoid oversubscription.
 PROCESS_MANY_THREADS = min(8, os.cpu_count() or 1)
 
 
 def runtime_uses_v5o(runtime: Any, *, model_generation: str | None = None) -> bool:
     return model_generation_uses_v5o(getattr(runtime, "model_version", None) or model_generation)
+
+
+def runtime_uses_v2o(runtime: Any, *, model_generation: str | None = None) -> bool:
+    return model_generation_uses_v2o(getattr(runtime, "model_version", None) or model_generation)
 
 
 def runtime_uses_exact_timestamps(runtime: Any, *, model_generation: str | None = None) -> bool:
@@ -68,6 +81,9 @@ def runtime_process_row_input(
     model_generation: str | None = None,
 ) -> Mapping[str, Any]:
     """Return one model-version-correct answer row at the native boundary."""
+    if runtime_uses_v2o(runtime, model_generation=model_generation):
+        # v2o answers are raw revlog rows; RWKV-SRS derives every input itself.
+        return v2o_revlog_row(row)
     if runtime_uses_v5o(runtime, model_generation=model_generation):
         context = _v5o_context(input_context)
         return context.process_row(row) if context is not None else v5o_answer_input_row(row)
@@ -82,6 +98,8 @@ def runtime_prediction_row_input(
     model_generation: str | None = None,
 ) -> Mapping[str, Any]:
     """Return one model-version-correct immutable prediction query."""
+    if runtime_uses_v2o(runtime, model_generation=model_generation):
+        return _v2o_query_input_row(row)
     if runtime_uses_v5o(runtime, model_generation=model_generation):
         context = _v5o_context(input_context)
         return context.prediction_row(row) if context is not None else v5o_prediction_input_row(row)
@@ -96,6 +114,8 @@ def runtime_live_candidate_row_input(
     model_generation: str | None = None,
 ) -> Mapping[str, Any]:
     """Return one model-version-correct native Live candidate seed row."""
+    if runtime_uses_v2o(runtime, model_generation=model_generation):
+        return v2o_live_seed_row(row)
     if runtime_uses_v5o(runtime, model_generation=model_generation):
         return v5o_live_candidate_input_row(row)
     return row
@@ -109,6 +129,8 @@ def runtime_process_many_input(
     model_generation: str | None = None,
 ) -> Any:
     """Build the versioned immutable native transport when one is available."""
+    if runtime_uses_v2o(runtime, model_generation=model_generation):
+        return v2o_revlog_batch(rows)
     if runtime_uses_v5o(runtime, model_generation=model_generation):
         batch_type = require_rwkv_v5o_review_batch(backend="rust")
         return batch_type.from_columns(
@@ -128,7 +150,10 @@ def runtime_predict_many_input(
     input_context: RuntimeInputContext | None = None,
     model_generation: str | None = None,
 ) -> Any:
-    """Build a V5 query batch or preserve the V1 mappings."""
+    """Build a v5o query batch or preserve the v1 mappings."""
+    if runtime_uses_v2o(runtime, model_generation=model_generation):
+        batch_type = require_rwkv_v2o_review_batch(backend="rust")
+        return batch_type.from_buffer(pack_v2o_query_rows(rows), kind="query")
     if runtime_uses_v5o(runtime, model_generation=model_generation):
         batch_type = require_rwkv_v5o_review_batch(backend="rust")
         return batch_type.from_columns(
@@ -138,10 +163,22 @@ def runtime_predict_many_input(
     return rows
 
 
+def v2o_revlog_batch(rows: Sequence[Mapping[str, Any]]) -> Any:
+    """Raw revlog rows as v2o's immutable little-endian transport."""
+
+    batch_type = require_rwkv_v2o_review_batch(backend="rust")
+    return batch_type.from_buffer(pack_v2o_revlog_rows(rows), kind="revlog")
+
+
+def _v2o_query_input_row(row: Mapping[str, Any]) -> dict[str, int]:
+    target = row["target_timestamp_ms"] if "target_timestamp_ms" in row else row["review_id"]
+    return v2o_query_row(row["card_id"], target)
+
+
 def _v5o_context(context: RuntimeInputContext | None) -> V5oInputContext | None:
-    # V5 requires retained catalog and source timing facts from its own context.
+    # v5o requires retained catalog and source timing facts from its own context.
     if context is not None and not isinstance(context, V5oInputContext):
-        raise ValueError("V5o requires its own retained-history input context")
+        raise ValueError("v5o requires its own retained-history input context")
     return context
 
 
@@ -156,7 +193,9 @@ def new_rwkvp_runtime(
 ):
     backend_name = normalize_rwkv_backend(backend)
     if model_generation_uses_v5o(model_generation) and backend_name != "rust":
-        raise ValueError("V5 requires the Rust runtime.")
+        raise ValueError("v5o requires the Rust runtime.")
+    if model_generation_uses_v2o(model_generation) and backend_name != "rust":
+        raise ValueError("v2o requires the Rust runtime.")
     with rwkv_backend_scope(backend_name):
         RWKV_SRS = require_rwkv_srs()
         seed_rwkv_srs_torch(
@@ -427,6 +466,22 @@ def _runtime_process_many(
     return [prediction for prediction, _curve in results]
 
 
+def runtime_gpu_preflight(runtime: Any, operation: str) -> bool:
+    """Whether ``runtime`` should attempt GPU ``operation`` work.
+
+    Every generation's runtime preflights its own (possibly partial) state.
+    Errors from a preflight are reported as unavailable, never raised.
+    """
+
+    check = getattr(runtime, "gpu_available", None)
+    if not callable(check):
+        return False
+    try:
+        return bool(check(operation))
+    except (RuntimeError, TypeError, ValueError):
+        return False
+
+
 def _begin_bulk_gpu_process(
     runtime,
     *,
@@ -435,14 +490,9 @@ def _begin_bulk_gpu_process(
 ) -> bool:
     if row_count < 2 or not process_many_uses_gpu(process_many_mode):
         return False
-    check = getattr(runtime, "gpu_available", None)
-    release = getattr(runtime, "release_gpu", None)
-    if not callable(check) or not callable(release):
+    if not callable(getattr(runtime, "release_gpu", None)):
         return False
-    try:
-        return bool(check("process"))
-    except (RuntimeError, TypeError, ValueError):
-        return False
+    return runtime_gpu_preflight(runtime, "process")
 
 
 def _finish_bulk_gpu_process(runtime) -> None:

@@ -19,6 +19,7 @@ from ..browser_card_info_runtime import (
     BrowserCardInfoRuntime,
     BrowserCardInfoRuntimeOwner,
 )
+from ..card_info_retrievability import newest_processable_review_ids_by_card
 from ..dataset_export import (
     load_review_data_for_checkpoint,
     open_checkpoint_runtime_from_load,
@@ -220,6 +221,9 @@ def load_browser_card_info_runtime(browser, *, scope: BrowserLoadScope) -> None:
                 )
             progress.update(1, 1, f"Found {len(card_ids):,} cards")
 
+        # Read before the history, inside the same collection operation: the
+        # loaded state then contains every review this records.
+        newest_review_id_by_card = newest_processable_review_ids_by_card(col)
         review_load = load_review_data_for_checkpoint(
             col,
             store,
@@ -240,10 +244,12 @@ def load_browser_card_info_runtime(browser, *, scope: BrowserLoadScope) -> None:
             review_load,
             progress,
             scope_cards=scope_cards,
+            predictions_only=True,
         )
         runtime = BrowserCardInfoRuntime(
             lease,
             visible_card_ids=None if card_ids is None else frozenset(card_ids),
+            newest_review_id_by_card=newest_review_id_by_card,
         )
         # Keep ownership until the GUI callback installs the lease. The stage
         # runner can observe cancellation after this operation returns, in which

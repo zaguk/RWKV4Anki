@@ -56,6 +56,18 @@ REQUIRED_UI_ASSET_SENTINELS = {
     "rwkvp_addon/frontend/ui.js": "RWKVFrontend",
 }
 NATIVE_SUFFIXES = (".abi3.so", ".so", ".pyd", ".dll", ".dylib")
+# Generation model directories under vendor/rwkv_srs/pretrained/.
+MODEL_GENERATION_DIRECTORIES = ("v1", "v2o", "v5")
+# The current v2o's two weight sets. Any other file under pretrained/v2o/ (for
+# example the retired earlier v2o's weights) is rejected.
+V2O_MODEL_SHA256 = {
+    "v2o-w1-9000e15.safetensors": (
+        "4907f5fb8e012bdc1fd3da9792a9fe796d16531a621c56a6fa284c7b92c75fec"
+    ),
+    "v2o-w1-9000.safetensors": (
+        "95d22635a56b54fefabccba418a08040c96ac982b6bc7bbaee1be606c2ac5711"
+    ),
+}
 SHA256_LENGTH = 64
 COMMIT_LENGTH = 40
 SUPPORTED_TARGETS = {
@@ -188,7 +200,8 @@ def validate_stage(
             "vendor/rwkv_srs/experimental",
             "vendor/rwkv_srs/auxiliary.py",
             "vendor/rwkv_srs/correction_training.py",
-            "vendor/rwkv_srs/v2o_batch.py",
+            # The retired earlier v2o's model directory. The current v2o uses
+            # pretrained/v2o/; its v2o_batch.py transport is a current module.
             "vendor/rwkv_srs/pretrained/v2",
         } or path.name == "rwkv-p-v2o.safetensors":
             errors.append(f"retired functionality in bundle: {relative}")
@@ -229,23 +242,30 @@ def validate_stage(
         if not safetensors_files:
             errors.append(
                 "missing RWKV-SRS safetensors models under "
-                "vendor/rwkv_srs/pretrained/v1/ or pretrained/v5/"
+                "vendor/rwkv_srs/pretrained/v1/, pretrained/v2o/ or pretrained/v5/"
             )
         for model in safetensors_files:
             relative_model = model.relative_to(model_dir)
             if model.name == "rwkv-p-v5o.safetensors":
                 errors.append(
-                    "retired original V5 model found; bundle v5o-a.safetensors instead: "
+                    "retired original v5o model found; bundle v5o-a.safetensors instead: "
                     f"vendor/rwkv_srs/pretrained/{relative_model.as_posix()}"
                 )
             if (
                 len(relative_model.parts) != 2
-                or relative_model.parts[0] not in {"v1", "v5"}
+                or relative_model.parts[0] not in MODEL_GENERATION_DIRECTORIES
             ):
                 errors.append(
                     "RWKV-SRS model is outside a generation directory: "
                     f"vendor/rwkv_srs/pretrained/{relative_model.as_posix()}"
                 )
+            elif relative_model.parts[0] == "v2o":
+                expected = V2O_MODEL_SHA256.get(model.name)
+                if expected is None or _sha256(model) != expected:
+                    errors.append(
+                        "v2o model is not a pinned current v2o artifact: "
+                        f"vendor/rwkv_srs/pretrained/{relative_model.as_posix()}"
+                    )
         errors.extend(_validate_configured_generation_models(stage, model_dir))
         manifest_path = stage / "vendor" / "RWKV_SRS_VENDOR.json"
         try:
@@ -289,12 +309,19 @@ def _validate_configured_generation_models(stage: Path, model_dir: Path) -> list
         return []
 
     errors: list[str] = []
-    for generation in ("v1", "v5"):
+    for generation in MODEL_GENERATION_DIRECTORIES:
         generation_dir = model_dir / generation
         if not any(generation_dir.glob("*.safetensors")):
             errors.append(
                 "missing selectable RWKV model generation: "
                 f"vendor/rwkv_srs/pretrained/{generation}/"
+            )
+        elif generation == "v2o":
+            # Both v2o weight sets ship (v2o goal D1): Settings offers both.
+            errors.extend(
+                f"missing v2o weight set: vendor/rwkv_srs/pretrained/v2o/{name}"
+                for name in V2O_MODEL_SHA256
+                if not (generation_dir / name).is_file()
             )
 
     generation_dir_name = _configured_generation_directory(config.get("model_generation"))
@@ -321,6 +348,8 @@ def _configured_generation_directory(value: object) -> str | None:
     normalized = value.casefold()
     if normalized == "v1":
         return "v1"
+    if normalized in {"v2", "v2o"}:
+        return "v2o"
     if normalized in {"v5", "v5o"}:
         return "v5"
     return None
@@ -447,7 +476,7 @@ def _validate_vendor_manifest_v2(vendor_root: Path, manifest: dict[str, object])
                 relative is None
                 or len(relative_parts) != 4
                 or relative_parts[:2] != ("rwkv_srs", "pretrained")
-                or relative_parts[2] not in {"v1", "v5"}
+                or relative_parts[2] not in MODEL_GENERATION_DIRECTORIES
                 or not relative.endswith(".safetensors")
             ):
                 errors.append(f"vendor manifest model {index} has an invalid path")

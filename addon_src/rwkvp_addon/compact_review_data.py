@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import struct
+import sys
+from array import array
 from bisect import bisect_right
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -13,6 +15,11 @@ NATIVE_PROCESS_REVIEW_FORMAT = "<qqqqqqqqdddqdd"
 NATIVE_PROCESS_REVIEW_RECORD = struct.Struct(NATIVE_PROCESS_REVIEW_FORMAT)
 
 _PROCESS_AUXILIARY_RECORD = struct.Struct("<qqqqqqqq")
+# v2o's raw revlog fields as 8-byte word positions inside the two records: id,
+# cid and ease in the native record; time, type and factor in the auxiliary one.
+_V2O_NATIVE_WORDS = (0, 1, 11)
+_V2O_AUXILIARY_WORDS = (1, 2, 5)
+_WORD = struct.calcsize("<q")
 _REVLOG_RECORD = struct.Struct("<qqqqqqqqqdqqqqqq")
 
 PROCESS_REVIEW_KEYS = (
@@ -388,6 +395,45 @@ class PackedProcessReviewRows(Sequence[Mapping[str, Any]]):
                 segment.auxiliary, local_index * _PROCESS_AUXILIARY_RECORD.size,
             )
             yield native[0], native[1], auxiliary[1], native[11]
+
+    def v2o_raw_columns(self) -> tuple[array, ...]:
+        """v2o's raw ``id, cid, ease, time, type, factor`` as six int64 arrays.
+
+        Each field is an int64 at a fixed word of a packed record, so a column
+        is one strided copy per segment instead of two unpacks per row.
+        """
+
+        columns = tuple(array("q") for _ in range(6))
+        native_width = NATIVE_PROCESS_REVIEW_RECORD.size // _WORD
+        auxiliary_width = _PROCESS_AUXILIARY_RECORD.size // _WORD
+        segment_start = 0
+        for segment in self._segments:
+            segment_stop = segment_start + segment.count
+            start = max(self._start, segment_start) - segment_start
+            stop = min(self._stop, segment_stop) - segment_start
+            if start < stop:
+                for buffer, width, words, targets in (
+                    (segment.native, native_width, _V2O_NATIVE_WORDS, columns[:3]),
+                    (segment.auxiliary, auxiliary_width, _V2O_AUXILIARY_WORDS, columns[3:]),
+                ):
+                    # Views are released at once: an appendable segment cannot
+                    # grow while a view of it is exported.
+                    with memoryview(buffer) as view, view.cast("q") as values:
+                        for word, target in zip(words, targets, strict=True):
+                            with values[start * width + word:stop * width:width] as column:
+                                target.frombytes(column.tobytes())
+            if segment_stop >= self._stop:
+                break
+            segment_start = segment_stop
+        if sys.byteorder != "little":
+            for column in columns:
+                column.byteswap()
+        return columns
+
+    def iter_v2o_raw_values(self) -> Iterator[tuple[int, int, int, int, int, int]]:
+        """Yield v2o's raw ``(id, cid, ease, time, type, factor)`` per row."""
+
+        return zip(*self.v2o_raw_columns(), strict=True)
 
     def iter_history_fingerprint_values(self) -> Iterator[tuple[Any, ...]]:
         """Yield values in ``HISTORY_FINGERPRINT_FIELDS`` order."""

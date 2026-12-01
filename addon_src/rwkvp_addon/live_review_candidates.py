@@ -18,9 +18,9 @@ from .anki_api import (
 from .filtered_deck_sort import FilteredDeckSortInfo
 from .live_review_engine import LiveReviewCandidate
 from .review_rows import ReviewData, prediction_rows_for_card_ids
-from .search_filters import required_search_with_filter
+from .search_filters import ANKI_FILTERED_DECK_GATHER_EXCLUSIONS, required_search_with_filter
 
-LIVE_REVIEW_CARD_SEARCH_EXCLUSIONS = "-is:buried -deck:filtered"
+LIVE_REVIEW_CARD_SEARCH_EXCLUSIONS = ANKI_FILTERED_DECK_GATHER_EXCLUSIONS
 FALLBACK_DESIRED_RETENTION = 0.9
 UNPREDICTED_RETRIEVABILITY = float("nan")
 

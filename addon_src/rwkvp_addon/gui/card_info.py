@@ -14,6 +14,7 @@ from ..addon_config import (
     card_info_rwkv_enabled,
 )
 from ..card_info_retrievability import (
+    CARD_INFO_OUT_OF_DATE_TEXT,
     CardInfoForgettingCurveGraph,
     CardInfoRetrievabilityValues,
     format_retrievability_percent,
@@ -103,6 +104,8 @@ def handle_card_info_rwkv_message(
             )
             if values is None:
                 return True, _unavailable_card_info_payload(True)
+            if values.out_of_date:
+                return True, _out_of_date_refresh_payload()
             return True, _immediate_refresh_payload(values.immediate)
         graph_lower_bound = card_info_forgetting_curve_graph_lower_bound_percent(config) / 100.0
         interval_predictor = require_rwkv_interval() if include_intervals or include_graph else None
@@ -124,6 +127,11 @@ def handle_card_info_rwkv_message(
 
     if values is None:
         return True, _unavailable_card_info_payload(immediate_refresh)
+    if values.out_of_date:
+        return True, _out_of_date_card_info_payload(
+            include_immediate=include_immediate,
+            include_forgetting_curve=include_forgetting_curve,
+        )
 
     return True, _card_info_payload(
         values,
@@ -138,6 +146,40 @@ def _immediate_refresh_payload(value: float | None) -> dict[str, Any]:
         "enabled": True,
         "available": True,
         "value": format_retrievability_percent(value),
+    }
+
+
+def _out_of_date_refresh_payload() -> dict[str, Any]:
+    """The refresh of a card whose reviews changed after the load.
+
+    The page puts the text in its Immediate row and drops its other RWKV rows
+    and the graph, which were calculated before the change.
+    """
+
+    return {
+        "enabled": True,
+        "available": True,
+        "outOfDate": True,
+        "value": CARD_INFO_OUT_OF_DATE_TEXT,
+    }
+
+
+def _out_of_date_card_info_payload(
+    *, include_immediate: bool, include_forgetting_curve: bool
+) -> dict[str, Any]:
+    """One row that says so, in place of every value and of the graph."""
+
+    if include_immediate:
+        key, label = "immediate", "RWKV Immediate Retrievability"
+    elif include_forgetting_curve:
+        key, label = "forgetting_curve", "RWKV Forgetting Curve Retrievability"
+    else:
+        key, label = "stability", "RWKV Forgetting Curve Stability"
+    return {
+        "available": True,
+        "outOfDate": True,
+        "rows": [{"key": key, "label": label, "value": CARD_INFO_OUT_OF_DATE_TEXT}],
+        "curveGraph": None,
     }
 
 

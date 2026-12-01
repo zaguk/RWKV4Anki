@@ -2,11 +2,18 @@ from __future__ import annotations
 
 import json
 import sys
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from copy import deepcopy
 from typing import Any
 
-from .constants import ADDON_ROOT, CHECKPOINT_SAVE_INTERVAL, DEFAULT_MODEL_ID, PREDICT_BATCH_SIZE
+from .constants import (
+    ADDON_ROOT,
+    CHECKPOINT_SAVE_INTERVAL,
+    DEFAULT_MODEL_ID,
+    PREDICT_BATCH_SIZE,
+    RETIRED_V2O_MODEL_ID,
+    USER_FILES_ROOT,
+)
 from .live_review_engine import (
     DEFAULT_HOT_PREDICT_LIMIT,
     DEFAULT_PREDICTION_REFRESH_LIMIT,
@@ -15,7 +22,11 @@ from .live_review_engine import (
 )
 from .metrics import RWKVPredictionMode
 from .model_generation import (
+    MODEL_GENERATIONS,
+    V1_MODEL_GENERATION,
+    V2O_MODEL_GENERATION,
     model_generation_capabilities,
+    model_generation_supports_behavior_lab,
     model_generation_supports_curves,
     normalize_model_generation,
 )
@@ -140,11 +151,11 @@ def normalized_addon_config(config: Mapping[str, Any] | None) -> dict[str, Any]:
         # into FP16; never invalidate an existing checkpoint implicitly.
         normalized[USE_FP16_STATE_CONFIG_KEY] = False
     if source_config and MODEL_GENERATION_CONFIG_KEY not in source_config:
-        # Configs saved by releases before generation selection are V1 configs.
-        # A fresh install receives config.json, which carries the explicit V1
+        # Configs saved by releases before generation selection are v1 configs.
+        # A fresh install receives config.json, which carries the explicit v1
         # default, while a legacy mapping must not silently switch model/state.
         normalized[MODEL_GENERATION_CONFIG_KEY] = _legacy_model_generation(source_config)
-        # V1 releases calculated curves by default. A sparse legacy mapping
+        # v1 releases calculated curves by default. A sparse legacy mapping
         # must inherit that generation's old default instead of the fresh-install
         # config.json value.
         if CALCULATE_FORGETTING_CURVES_CONFIG_KEY not in source_config:
@@ -153,6 +164,11 @@ def normalized_addon_config(config: Mapping[str, Any] | None) -> dict[str, Any]:
             normalized[CARD_INFO_INTERVALS_CONFIG_KEY] = True
     else:
         normalized[MODEL_GENERATION_CONFIG_KEY] = configured_model_generation(normalized)
+    if is_retired_v2o_config(source_config):
+        # The unrelated earlier v2o (removed in e041a17) persisted generation
+        # "v2o" with model "rwkv-p-v2o". Such a stale mapping is not the current
+        # v2o: keep the v1 fallback it has received since that removal.
+        normalized[MODEL_GENERATION_CONFIG_KEY] = V1_MODEL_GENERATION
     normalized[MODEL_CONFIG_KEY] = configured_model_id(normalized)
     normalized[USE_FP16_STATE_CONFIG_KEY] = use_fp16_state(normalized)
     # Retire the independent toggle. Preserve its effective GPU choice once,
@@ -162,9 +178,9 @@ def normalized_addon_config(config: Mapping[str, Any] | None) -> dict[str, Any]:
         normalized[PREDICT_MANY_MODE_CONFIG_KEY] = PREDICT_MANY_FULL_FP16_MODE
     normalized.pop(USE_FP16_GPU_PREDICTIONS_CONFIG_KEY, None)
     if not model_generation_supports_curves(normalized[MODEL_GENERATION_CONFIG_KEY]):
-        # Immediate-only generations cannot enable the V1 curve APIs. Persist the master
+        # Immediate-only generations cannot enable the v1 curve APIs. Persist the master
         # switch and every dependent boolean as off, rather than merely making
-        # their helpers return false. This prevents unavailable V1-only
+        # their helpers return false. This prevents unavailable v1-only
         # features from silently reappearing after a later generation change.
         for key in (
             CALCULATE_FORGETTING_CURVES_CONFIG_KEY,
@@ -256,7 +272,7 @@ def state_precision(config: Mapping[str, Any] | None) -> str:
 
 
 def gpu_prediction_math(config: Mapping[str, Any] | None) -> str:
-    """Explicit V1/V5 arithmetic choice; independent of canonical storage."""
+    """Explicit GPU arithmetic choice; independent of canonical storage."""
     return prediction_mode_math(configured_prediction_mode(config))
 
 
@@ -265,9 +281,11 @@ def configured_prediction_mode(config: Mapping[str, Any] | None) -> str:
 
 
 def configured_model_generation(config: Mapping[str, Any] | None) -> str:
-    # Raw/absent mappings retain the low-level V1 compatibility default. New
+    # Raw/absent mappings retain the low-level v1 compatibility default. New
     # user configurations pass through ``default_addon_config()`` first and
-    # therefore explicitly carry the V1 default from config.json.
+    # therefore explicitly carry the fresh-install default from config.json.
+    if is_retired_v2o_config(config):
+        return V1_MODEL_GENERATION
     value = None if not config else config.get(MODEL_GENERATION_CONFIG_KEY)
     return normalize_model_generation(value)
 
@@ -296,14 +314,19 @@ def addon_config_for_mw(mw) -> dict[str, Any]:
     config = dict(addon_manager.getConfig(addon) or {})
     # Anki merges new config.json defaults over a user's stored mapping before
     # getConfig() returns it. Consult the public add-on metadata accessor so a
-    # pre-generation config remains V1 instead of inheriting the fresh-install key.
+    # pre-generation config remains v1 instead of inheriting the fresh-install key.
     addon_meta = getattr(addon_manager, "addonMeta", None)
     if callable(addon_meta):
         try:
             user_config = addon_meta(addon).get("config", {})
         except (AttributeError, TypeError):
             user_config = {}
-        if (
+        if not user_config and has_existing_generation_state():
+            # No stored config, but earlier v1/v5o use left checkpoint state:
+            # this is an existing installation, not a fresh one (D2).
+            config[MODEL_GENERATION_CONFIG_KEY] = V1_MODEL_GENERATION
+            config[MODEL_CONFIG_KEY] = DEFAULT_MODEL_ID
+        elif (
             isinstance(user_config, Mapping)
             and user_config
             and MODEL_GENERATION_CONFIG_KEY not in user_config
@@ -318,6 +341,134 @@ def addon_config_for_mw(mw) -> dict[str, Any]:
 
 def _legacy_model_generation(config: Mapping[str, Any]) -> str:
     return legacy_model_generation(config.get(MODEL_CONFIG_KEY))
+
+
+def is_retired_v2o_config(config: Mapping[str, Any] | None) -> bool:
+    """True for a stored mapping of the retired earlier v2o, never the current one."""
+
+    if not config:
+        return False
+    generation = str(config.get(MODEL_GENERATION_CONFIG_KEY) or "").strip().casefold()
+    return (
+        generation in {"v2", V2O_MODEL_GENERATION}
+        and str(config.get(MODEL_CONFIG_KEY) or "").strip() == RETIRED_V2O_MODEL_ID
+    )
+
+
+def has_existing_generation_state(user_files_root=None) -> bool:
+    """True when a profile already holds v1/v5o checkpoint state.
+
+    Anki returns config.json defaults when an installation never stored its own
+    config. An installation that has nevertheless used the add-on keeps the v1
+    generation it was using rather than inheriting the v2o fresh-install default
+    (v2o goal D2). Current v2o state lives only under checkpoints/v2o/.
+    """
+
+    root = (USER_FILES_ROOT if user_files_root is None else user_files_root) / "profiles"
+    try:
+        profiles = [path for path in root.iterdir() if path.is_dir()]
+    except OSError:
+        return False
+    for profile in profiles:
+        candidates = (
+            profile / "checkpoint_manifest.json",
+            profile / "checkpoints" / "checkpoint_manifest.json",
+            profile / "checkpoints" / "v1" / "checkpoint_manifest.json",
+            profile / "checkpoints" / "v5" / "checkpoint_manifest.json",
+        )
+        try:
+            if any(candidate.is_file() for candidate in candidates):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def remember_initial_model_generation_for_mw(mw) -> bool:
+    """Store the generation an installation starts on, the first time it is resolved.
+
+    Anki keeps nothing for an installation that never saved its settings, so
+    ``addon_config_for_mw`` tells a fresh installation (v2o) from an earlier
+    one (v1) by the checkpoint files it finds (v2o goal D2). That only holds
+    until the installation creates such files itself: a retained generation
+    comparison publishes v1 and v5o checkpoints, and a fresh v2o installation
+    would read as an earlier one from then on. Storing the answer once ends
+    the guessing.
+
+    Only the generation and its model are stored. Every other setting keeps
+    following the shipped defaults, exactly as before. Returns whether
+    something was stored.
+    """
+
+    addon_manager = getattr(mw, "addonManager", None)
+    addon_meta = getattr(addon_manager, "addonMeta", None)
+    write_config = getattr(addon_manager, "writeConfig", None)
+    if not callable(addon_meta) or not callable(write_config):
+        return False
+    addon = addon_manager.addonFromModule(__name__)
+    try:
+        user_config = addon_meta(addon).get("config", {})
+    except (AttributeError, TypeError):
+        return False
+    if user_config:
+        return False
+    config = addon_config_for_mw(mw)
+    write_config(
+        addon,
+        {
+            MODEL_GENERATION_CONFIG_KEY: config[MODEL_GENERATION_CONFIG_KEY],
+            MODEL_CONFIG_KEY: config[MODEL_CONFIG_KEY],
+        },
+    )
+    return True
+
+
+def remember_checkpoint_state_precision_for_mw(
+    mw, checkpoint_precision: Callable[[tuple[str, ...]], str | None]
+) -> bool:
+    """Store the storage precision of the profile's checkpoint when no choice is stored.
+
+    Anki merges the shipped defaults into the stored settings before the add-on
+    sees them. Settings stored before ``use_fp16_state`` existed, and settings
+    that hold only the starting generation, therefore read as the shipped FP16
+    default. A checkpoint built as FP32 would then count as built for another
+    precision and need a rebuild. The checkpoint the profile already has shows
+    what the installation uses, so its precision is stored once (v2o goal D32).
+
+    ``checkpoint_precision`` receives the generations to look at, the configured
+    one first, and returns "fp16", "fp32", or None when the profile has no
+    checkpoint. Without a checkpoint nothing is stored: nothing can be
+    invalidated, and the next build follows the shipped default. Every other
+    stored value is kept. Returns whether something was stored.
+    """
+
+    addon_manager = getattr(mw, "addonManager", None)
+    addon_meta = getattr(addon_manager, "addonMeta", None)
+    write_config = getattr(addon_manager, "writeConfig", None)
+    if not callable(addon_meta) or not callable(write_config):
+        return False
+    addon = addon_manager.addonFromModule(__name__)
+    try:
+        user_config = addon_meta(addon).get("config", {})
+    except (AttributeError, TypeError):
+        return False
+    if (
+        not isinstance(user_config, Mapping)
+        # Nothing stored at all is remember_initial_model_generation_for_mw's
+        # case. It runs first, and a lone precision key would read as settings
+        # from before generations existed.
+        or not user_config
+        or USE_FP16_STATE_CONFIG_KEY in user_config
+    ):
+        return False
+    configured = configured_model_generation(addon_config_for_mw(mw))
+    precision = checkpoint_precision(
+        (configured, *(g for g in MODEL_GENERATIONS if g != configured))
+    )
+    if precision not in {"fp16", "fp32"}:
+        return False
+    write_config(addon, {**user_config, USE_FP16_STATE_CONFIG_KEY: precision == "fp16"})
+    return True
 
 
 def write_addon_config_for_mw(mw, config: Mapping[str, Any]) -> None:
@@ -629,7 +780,7 @@ def adaptive_desired_retention_enabled(config: Mapping[str, Any] | None) -> bool
 
 
 def behavior_lab_enabled(config: Mapping[str, Any] | None) -> bool:
-    if not model_generation_supports_curves(configured_model_generation(config)):
+    if not model_generation_supports_behavior_lab(configured_model_generation(config)):
         return False
     if not config:
         return False

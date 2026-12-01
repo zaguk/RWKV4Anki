@@ -18,8 +18,10 @@ from ..anki_api import (
     deck_name,
     deck_retentions_for_subtree,
     ensure_no_deck_name_collision,
+    filtered_deck_card_ids,
     find_cards,
     fsrs_difficulties_for_card_ids,
+    rename_deck_in_last_undo_step,
     validate_search,
 )
 from ..dataset_export import (
@@ -31,9 +33,13 @@ from ..filtered_deck import (
     EmptyFilteredDeckPlanError,
     FilteredDeckSettings,
     FilteredDeckSortInfo,
+    HeldCardCounts,
     build_filtered_deck_plan,
     ensure_filtered_deck_plan_has_selected_cards,
     filtered_deck_candidate_search,
+    filtered_deck_held_card_searches,
+    held_cards_note,
+    plan_with_gathered_cards,
 )
 from ..filtered_deck_predictors import filtered_deck_predictor_for_mode
 from ..filtered_deck_sort import FILTERED_DECK_ORDER_OPTIONS, FilteredDeckOrder
@@ -200,9 +206,12 @@ class FilteredDeckDialog(WebDialogHost):
             card_ids = find_cards(col, candidate_search)
             if not card_ids:
                 raise ValueError(
-                    _no_candidate_cards_message(
-                        settings,
-                        extra_search=search_filter,
+                    _with_held_cards_note(
+                        _no_candidate_cards_message(
+                            settings,
+                            extra_search=search_filter,
+                        ),
+                        self._held_card_counts(col, settings, search_filter),
                     )
                 )
             progress.update(0, 1, "Reading card tie-break metadata")
@@ -249,6 +258,7 @@ class FilteredDeckDialog(WebDialogHost):
                         card_ids,
                         review_load.review_data,
                     ),
+                    predictions_only=True,
                 )
                 prediction_source = runtime
             else:
@@ -296,7 +306,13 @@ class FilteredDeckDialog(WebDialogHost):
 
         def create_op(col, _progress, previous):
             plan, deck_name_prefix, collision_prefixes = previous
-            ensure_filtered_deck_plan_has_selected_cards(plan)
+            held = self._held_card_counts(col, settings, search_filter)
+            try:
+                ensure_filtered_deck_plan_has_selected_cards(plan)
+            except EmptyFilteredDeckPlanError as exc:
+                raise EmptyFilteredDeckPlanError(
+                    _with_held_cards_note(str(exc), held)
+                ) from None
             ensure_no_deck_name_collision(
                 col,
                 name=plan.deck_name,
@@ -319,6 +335,16 @@ class FilteredDeckDialog(WebDialogHost):
                 order_index=1,
                 **order_options,
             )
+            # Report and name the deck by the cards Anki actually moved in.
+            gathered_plan = plan_with_gathered_cards(
+                plan,
+                filtered_deck_card_ids(col, op_result.id),
+                deck_name_prefix=deck_name_prefix,
+            )
+            if gathered_plan.deck_name != plan.deck_name:
+                op_result.changes.CopyFrom(
+                    rename_deck_in_last_undo_step(col, op_result.id, gathered_plan.deck_name)
+                )
             all_settings = store.settings()
             filtered_settings = all_settings.setdefault("filtered_deck_settings", {})
             if not isinstance(filtered_settings, dict):
@@ -326,19 +352,22 @@ class FilteredDeckDialog(WebDialogHost):
                 all_settings["filtered_deck_settings"] = filtered_settings
             filtered_settings[self.settings_key] = request.saved_settings(self.form_spec)
             store.write_settings(all_settings)
-            return plan, op_result
+            return gathered_plan, op_result, held
 
         def success(result) -> None:
             if self.cleaned_up:
                 return
             self._study_controller.finish_submission(rerender=False)
-            plan, op_result = result
+            plan, op_result, held = result
             notify_collection_operation_finished(op_result)
             self.accept()
             show_quiet_info(
-                f"Created filtered deck:\n{plan.deck_name}\n\n"
-                f"Selected cards: {len(plan.selected)}\n"
-                f"Expected R: {plan.expected_retrievability:.4f}",
+                _with_held_cards_note(
+                    f"Created filtered deck:\n{plan.deck_name}\n\n"
+                    f"Selected cards: {len(plan.selected)}\n"
+                    f"Expected R: {plan.expected_retrievability:.4f}",
+                    held,
+                ),
                 title=self.mode_spec.warning_title,
                 parent=mw,
             )
@@ -388,6 +417,22 @@ class FilteredDeckDialog(WebDialogHost):
             random_card_percent=(
                 request.random_card_percent if self.mode == RetrievabilityMode.IMMEDIATE else 0.0
             ),
+        )
+
+    def _held_card_counts(
+        self,
+        col,
+        settings: FilteredDeckSettings,
+        search_filter: str | None,
+    ) -> HeldCardCounts:
+        in_filtered_search, buried_search = filtered_deck_held_card_searches(
+            active_card_search_for_deck(col, self.deck_id),
+            settings,
+            extra_search=search_filter,
+        )
+        return HeldCardCounts(
+            in_filtered_deck=len(find_cards(col, in_filtered_search)),
+            buried=len(find_cards(col, buried_search)),
         )
 
     def _matching_candidate_count(self, search_filter: str) -> int:
@@ -491,6 +536,11 @@ def _no_candidate_cards_message(
     if settings.same_day_only:
         return f"No candidate cards matched the source deck search{suffix} and rated:1."
     return f"No candidate cards matched the source deck search{suffix}."
+
+
+def _with_held_cards_note(message: str, held: HeldCardCounts) -> str:
+    note = held_cards_note(held)
+    return f"{message}\n\n{note}" if note else message
 
 
 def _additional_collision_prefixes(

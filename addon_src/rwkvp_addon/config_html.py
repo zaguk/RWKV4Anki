@@ -16,8 +16,17 @@ from .addon_config import (
     configured_model_generation,
     webview_popup_control_mode,
 )
+from .addon_version import installed_addon_version_label
 from .config_options import CONFIG_OPTIONS, CONFIG_SECTIONS, ConfigOption
-from .model_generation import MODEL_GENERATIONS, V5O_MODEL_GENERATION, model_generation_label
+from .model_generation import (
+    MODEL_GENERATIONS,
+    V2O_MODEL_GENERATION,
+    V5O_MODEL_GENERATION,
+    model_generation_choice_label,
+    model_generation_deprecation_notice,
+    model_generation_label,
+    model_generation_supports_curves,
+)
 from .review_type_normalization import parse_cutoff_datetime
 from .rwkv_performance_modes import prediction_mode_label
 from .settings_view import settings_pages
@@ -151,7 +160,14 @@ def build_settings_payload(
     initial_setup: bool = False,
     apply_enabled: bool = False,
     model_choices_by_generation: Mapping[str, Sequence[str]] | None = None,
+    version_label: str | None = None,
 ) -> dict[str, Any]:
+    """Build the Settings screen data.
+
+    ``version_label`` defaults to the installed add-on's version, shown at the
+    right of the Settings tab bar.
+    """
+
     generation_model_choices = _model_choices_by_generation(choices, model_choices_by_generation)
     rendered_choices = dict(choices)
     rendered_choices[(MODEL_CONFIG_KEY,)] = generation_model_choices[
@@ -192,8 +208,25 @@ def build_settings_payload(
             "predictionMode": PREDICT_MANY_MODE_CONFIG_KEY,
             "predictionRefreshLimit": LIVE_REVIEW_PREDICTION_REFRESH_LIMIT_CONFIG_KEY,
             "v5": V5O_MODEL_GENERATION,
+            "v2o": V2O_MODEL_GENERATION,
+            "generationLabels": {
+                generation: model_generation_label(generation)
+                for generation in MODEL_GENERATIONS
+            },
+            # Capability, not a generation name: which generations have curves.
+            "curveGenerations": [
+                generation for generation in MODEL_GENERATIONS
+                if model_generation_supports_curves(generation)
+            ],
+            # Shown under RWKV Generation while a deprecated generation is selected.
+            "generationDeprecationNotes": {
+                generation: note
+                for generation in MODEL_GENERATIONS
+                if (note := model_generation_deprecation_notice(generation, in_settings=True))
+            },
         },
         "faq": setup_faq_items(),
+        "version": version_label if version_label is not None else installed_addon_version_label(),
     }
 
 
@@ -208,6 +241,7 @@ def render_config_html(
     apply_enabled: bool = False,
     generation: int = 1,
     model_choices_by_generation: Mapping[str, Sequence[str]] | None = None,
+    version_label: str | None = None,
 ) -> str:
     data = build_settings_payload(
         config,
@@ -218,6 +252,7 @@ def render_config_html(
         initial_setup=initial_setup,
         apply_enabled=apply_enabled,
         model_choices_by_generation=model_choices_by_generation,
+        version_label=version_label,
     )
     return render_svelte_document(
         "settings",
@@ -373,7 +408,7 @@ def _set_path(config: dict[str, Any], path: tuple[str, ...], value: Any) -> None
 
 def _choice_label(value: str) -> str:
     if value.casefold() in MODEL_GENERATIONS:
-        return model_generation_label(value)
+        return model_generation_choice_label(value)
     return prediction_mode_label(value)
 
 

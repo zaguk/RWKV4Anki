@@ -19,6 +19,8 @@ from ..addon_config import (
     configured_runtime_model_id,
     curve_rescheduling_enabled,
     process_many_mode,
+    remember_checkpoint_state_precision_for_mw,
+    remember_initial_model_generation_for_mw,
     rwkv_immediate_enabled,
     show_checkpoint_rebuild_confirmation,
     state_precision,
@@ -46,6 +48,10 @@ from ..dataset_export import (
     initialize_or_update_checkpoint_from_load,
     load_review_data_for_checkpoint,
 )
+from ..generation_deprecation import (
+    mark_deprecation_notice_seen_for_profile,
+    pending_deprecation_notice_for_mw,
+)
 from ..initial_setup import initial_setup_seen_for_mw
 from ..process_speed_cache import (
     CHECKPOINT_SPEED_CPU_MEASUREMENT,
@@ -57,6 +63,7 @@ from ..process_speed_cache import (
     checkpoint_build_speed_estimate,
     process_many_speed_cache_path,
 )
+from ..profile_store import profile_checkpoint_state_precision
 from ..runtime import manager_for_mw, reset_runtime, store_for_mw
 from ..rwkv_modes import (
     RETRIEVABILITY_MODES,
@@ -85,6 +92,7 @@ from .web_message import (
     WebMessageButton,
     ask_web_choice,
     ask_web_confirmation,
+    show_web_info,
     show_web_warning,
 )
 
@@ -116,6 +124,8 @@ _RWKV_MENU_REBUILD_TITLE = "🔴 RWKV"
 _INITIAL_SETUP_DELAY_MS = 1_500
 _initial_setup_pending_profile: str | None = None
 _initial_setup_offered_profile: str | None = None
+_deprecation_notice_pending_profile: str | None = None
+_deprecation_notice_shown_profile: str | None = None
 
 
 @dataclass(frozen=True)
@@ -269,14 +279,20 @@ def setup_menu() -> None:
     with suppress(Exception):
         prune_windows_native_cache_at_startup()
     _register_addon_lifecycle_hooks()
+    gui_hooks.profile_did_open.append(_remember_initial_model_generation)
+    gui_hooks.profile_did_open.append(_remember_checkpoint_state_precision)
     gui_hooks.profile_did_open.append(refresh_menu_state)
     gui_hooks.profile_did_open.append(_schedule_initial_setup)
+    gui_hooks.profile_did_open.append(_schedule_generation_deprecation_notice)
     gui_hooks.profile_will_close.append(_on_profile_will_close)
+    _remember_initial_model_generation()
+    _remember_checkpoint_state_precision()
     refresh_menu_state()
     # Add-ons normally register profile_did_open before Anki opens a profile,
     # but reloads and newer startup sequences can initialize us afterward.
-    # The scheduler is idempotent, so eagerly checking closes that race.
+    # The schedulers are idempotent, so eagerly checking closes that race.
     _schedule_initial_setup()
+    _schedule_generation_deprecation_notice()
 
 
 
@@ -335,9 +351,44 @@ def _on_addon_manager_will_install_addon(_manager, addon_id: str) -> None:
 
 def _on_profile_will_close() -> None:
     global _initial_setup_offered_profile, _initial_setup_pending_profile
+    global _deprecation_notice_pending_profile, _deprecation_notice_shown_profile
     _initial_setup_pending_profile = None
     _initial_setup_offered_profile = None
+    _deprecation_notice_pending_profile = None
+    _deprecation_notice_shown_profile = None
     _release_all_runtime_state()
+
+
+def _remember_initial_model_generation() -> None:
+    """Fix the generation of an installation that never saved its settings.
+
+    It runs before anything can create checkpoints of another generation.
+    A profile folder that cannot be written must not make Anki's startup fail;
+    the next start tries again.
+    """
+
+    with suppress(Exception):
+        remember_initial_model_generation_for_mw(mw)
+
+
+def _remember_checkpoint_state_precision() -> None:
+    """Keep the storage precision of the profile's checkpoint when none is stored.
+
+    It runs after the starting generation is stored and before anything reads
+    the settings for this profile's checkpoint, so settings from before the
+    precision choice existed do not turn an FP32 checkpoint into one that needs
+    a rebuild (v2o goal D32). Without an open profile there is no checkpoint to
+    look at. A failure must not break startup; the next profile open tries again.
+    """
+
+    with suppress(Exception):
+        if mw.col is None:
+            return
+        opened_profile = profile_name(mw)
+        remember_checkpoint_state_precision_for_mw(
+            mw,
+            lambda generations: profile_checkpoint_state_precision(opened_profile, generations),
+        )
 
 
 def _schedule_initial_setup() -> None:
@@ -381,6 +432,59 @@ def _schedule_initial_setup() -> None:
             # the profile will retry while the seen marker remains absent.
             return
         _initial_setup_offered_profile = opened_profile
+
+    mw.progress.single_shot(
+        _INITIAL_SETUP_DELAY_MS,
+        show_if_still_current,
+        True,
+    )
+
+
+def _schedule_generation_deprecation_notice() -> None:
+    """Tell someone on a deprecated generation once per profile, after startup settles.
+
+    It waits for a later profile open while first-run Guided Setup is still due,
+    so the two never open together. The profile records the notice when it is
+    closed; a failure to read or write that record must not break startup.
+    """
+
+    global _deprecation_notice_pending_profile
+    if mw.col is None:
+        return
+    opened_profile = profile_name(mw)
+    if opened_profile in (_deprecation_notice_pending_profile, _deprecation_notice_shown_profile):
+        return
+    try:
+        if pending_deprecation_notice_for_mw(mw) is None or not initial_setup_seen_for_mw(mw):
+            return
+    except Exception:
+        return
+    _deprecation_notice_pending_profile = opened_profile
+
+    def show_if_still_current() -> None:
+        global _deprecation_notice_pending_profile, _deprecation_notice_shown_profile
+        if _deprecation_notice_pending_profile == opened_profile:
+            _deprecation_notice_pending_profile = None
+        if mw.col is None or profile_name(mw) != opened_profile:
+            return
+        try:
+            # Read again: the generation may have been changed in the meantime.
+            notice = pending_deprecation_notice_for_mw(mw)
+        except Exception:
+            return
+        if notice is None:
+            return
+        generation, message = notice
+
+        def remember() -> None:
+            with suppress(Exception):
+                mark_deprecation_notice_seen_for_profile(opened_profile, generation)
+
+        try:
+            show_web_info(message, title="RWKV", parent=mw, on_closed=remember)
+        except Exception:
+            return
+        _deprecation_notice_shown_profile = opened_profile
 
     mw.progress.single_shot(
         _INITIAL_SETUP_DELAY_MS,

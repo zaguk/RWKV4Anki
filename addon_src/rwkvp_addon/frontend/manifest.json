@@ -1,7 +1,7 @@
 {
   "schema": 1,
-  "source_sha256": "0260abdcbcfc4ee2367d1d74668c30f6db2af47135bc5cd2fb6103067af5b7fa",
-  "bundle_sha256": "63aac55bca36c3356435d878fc4ca4649446a9b35838750a61f3a42737a562f5",
+  "source_sha256": "512805d445083deba3ca6deb5d85a323b643647fffe0220a57725b4cd4396e5f",
+  "bundle_sha256": "aee369352f087e6ba8a4196a0fe1d942a836010ab754c41796cd35991b9d382d",
   "svelte": "5.57.2",
   "libraries": [
     {

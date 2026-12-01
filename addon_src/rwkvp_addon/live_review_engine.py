@@ -26,8 +26,11 @@ from .live_review_stats import (
 )
 from .review_load_policy import (
     DEFAULT_MINIMUM_RETENTION_STEP,
+    LIMIT_UNIT_CARDS,
+    LIMIT_UNIT_REVIEWS,
     is_same_day_elapsed,
     prediction_below_retention,
+    validate_limit_unit,
     validate_random_card_percent,
 )
 
@@ -76,6 +79,9 @@ class LiveReviewSettings:
     quiet_refresh_attempts: int = DEFAULT_QUIET_REFRESH_ATTEMPTS
     review_limit: int | None = None
     minimum_review_limit: int = 0
+    # Whether review_limit and minimum_review_limit count answers or distinct
+    # answered cards. Same-day re-entry delays always count answers.
+    limit_unit: str = LIMIT_UNIT_REVIEWS
     minimum_retention_extra_quantum: float = DEFAULT_MINIMUM_RETENTION_STEP
     allow_same_day_repeats: bool = False
     same_day_reentry_delay_reviews: int = DEFAULT_SAME_DAY_REENTRY_DELAY_REVIEWS
@@ -85,6 +91,7 @@ class LiveReviewSettings:
 
     def __post_init__(self) -> None:
         validate_random_card_percent(self.random_card_percent)
+        validate_limit_unit(self.limit_unit)
         _require_non_negative("hot_predict_limit", self.hot_predict_limit)
         _require_non_negative("hot_curve_margin", self.hot_curve_margin)
         _require_non_negative(
@@ -299,6 +306,7 @@ class LiveAnswerResult:
     reviews_done: int = 0
     undoable_review_count: int = 0
     transient_applied_review_count: int = 0
+    cards_done: int = 0
 
 
 @dataclass(frozen=True)
@@ -308,6 +316,7 @@ class LiveUndoResult:
     reviews_done: int
     undoable_review_count: int
     needs_targeted_repair: bool = False
+    cards_done: int = 0
 
 
 @dataclass(frozen=True)
@@ -353,6 +362,10 @@ class LiveReviewEngine:
     _candidate_table: _LiveCandidateTable = field(default_factory=_LiveCandidateTable)
     _hot_registry: dict[int, LiveHotCard] = field(default_factory=dict)
     _answered_card_ids: set[int] = field(default_factory=set)
+    # Answers per card that still count towards the session, for card limits.
+    # Unlike _answered_card_ids this survives close(), as reviews_done does, so
+    # the end-of-session message can report it.
+    _answer_counts_by_card: dict[int, int] = field(default_factory=dict)
     _emitted_card_ids: set[int] = field(default_factory=set)
     _emitted_card_order: list[int] = field(default_factory=list)
     _unavailable_card_ids: set[int] = field(default_factory=set)
@@ -453,6 +466,20 @@ class LiveReviewEngine:
     def undoable_review_count(self) -> int:
         return len(self._undoable_review_rows)
 
+    @property
+    def cards_done(self) -> int:
+        """Distinct cards answered in this session, net of undone answers."""
+
+        return len(self._answer_counts_by_card)
+
+    @property
+    def limit_progress(self) -> int:
+        """The count that the session's minimum and maximum apply to."""
+
+        if self.settings.limit_unit == LIMIT_UNIT_CARDS:
+            return self.cards_done
+        return self.reviews_done
+
     def retention_summary(self) -> LiveRetentionSummary:
         return summarize_live_retention_records(
             self._retention_records_by_review_id.values(),
@@ -509,6 +536,8 @@ class LiveReviewEngine:
         return {
             "active": bool(self.active),
             "reviews_done": int(self.reviews_done),
+            "cards_done": int(self.cards_done),
+            "limit_unit": self.settings.limit_unit,
             "review_limit": self.settings.review_limit,
             "minimum_review_limit": self.settings.minimum_review_limit,
             "minimum_retention_extra": float(self.minimum_retention_extra),
@@ -1116,6 +1145,7 @@ class LiveReviewEngine:
                 reviews_done=self.reviews_done,
                 undoable_review_count=self.undoable_review_count,
                 transient_applied_review_count=self.transient_applied_review_count,
+                cards_done=self.cards_done,
             )
         if normalized_card_id not in self._emitted_card_ids:
             return LiveAnswerResult(
@@ -1124,6 +1154,7 @@ class LiveReviewEngine:
                 reviews_done=self.reviews_done,
                 undoable_review_count=self.undoable_review_count,
                 transient_applied_review_count=self.transient_applied_review_count,
+                cards_done=self.cards_done,
             )
 
         review_id = _review_id_from_row(review_row)
@@ -1153,6 +1184,9 @@ class LiveReviewEngine:
             )
 
         self.reviews_done += 1
+        self._answer_counts_by_card[normalized_card_id] = (
+            self._answer_counts_by_card.get(normalized_card_id, 0) + 1
+        )
         self.session_generation += 1
         self._answered_card_ids.add(normalized_card_id)
         self._discard_emitted(normalized_card_id)
@@ -1188,6 +1222,7 @@ class LiveReviewEngine:
             reviews_done=self.reviews_done,
             undoable_review_count=self.undoable_review_count,
             transient_applied_review_count=self.transient_applied_review_count,
+            cards_done=self.cards_done,
         )
         if status == LiveAnswerStatus.STOPPED_LIMIT:
             self.close()
@@ -1202,6 +1237,7 @@ class LiveReviewEngine:
                 review_id=int(review_id),
                 reviews_done=self.reviews_done,
                 undoable_review_count=self.undoable_review_count,
+                cards_done=self.cards_done,
             )
         normalized = int(review_id)
         undoable_rows = list(self._undoable_review_rows)
@@ -1215,14 +1251,16 @@ class LiveReviewEngine:
                         review_id=normalized,
                         reviews_done=self.reviews_done,
                         undoable_review_count=self.undoable_review_count,
+                        cards_done=self.cards_done,
                     )
                 del undoable_rows[index]
                 self._undoable_review_rows = deque(undoable_rows)
                 # Candidate-index rebuilding depends on whether the minimum
-                # review target is still active. Move the counter back before
+                # review target is still active. Move the counters back before
                 # restoring either the pre-reconciliation universe or the
                 # answered card so both are indexed under the pre-answer policy.
                 self.reviews_done = max(0, self.reviews_done - 1)
+                self._forget_counted_answer(int(row["card_id"]))
                 self._restore_candidate_universe_for_undo(normalized)
                 self._restore_undo_candidate(row)
                 for card_id in self._native_hot_includes_by_review_id.pop(
@@ -1243,12 +1281,14 @@ class LiveReviewEngine:
                     reviews_done=self.reviews_done,
                     undoable_review_count=self.undoable_review_count,
                     needs_targeted_repair=True,
+                    cards_done=self.cards_done,
                 )
         return LiveUndoResult(
             status=LiveUndoStatus.IGNORED,
             review_id=normalized,
             reviews_done=self.reviews_done,
             undoable_review_count=self.undoable_review_count,
+            cards_done=self.cards_done,
         )
 
     def close(self) -> None:
@@ -1509,12 +1549,19 @@ class LiveReviewEngine:
     def _review_limit_reached(self) -> bool:
         return (
             self.settings.review_limit is not None
-            and self.reviews_done >= self.settings.review_limit
+            and self.limit_progress >= self.settings.review_limit
         )
 
     def _minimum_fill_active(self) -> bool:
         target = self._minimum_review_target()
-        return target > 0 and self.reviews_done < target
+        return target > 0 and self.limit_progress < target
+
+    def _forget_counted_answer(self, card_id: int) -> None:
+        remaining = self._answer_counts_by_card.get(card_id, 0) - 1
+        if remaining > 0:
+            self._answer_counts_by_card[card_id] = remaining
+        else:
+            self._answer_counts_by_card.pop(card_id, None)
 
     def _minimum_review_target(self) -> int:
         configured = max(0, int(self.settings.minimum_review_limit))
@@ -1844,14 +1891,7 @@ def _with_undoable_review_count(
     result: LiveAnswerResult,
     undoable_review_count: int,
 ) -> LiveAnswerResult:
-    return LiveAnswerResult(
-        status=result.status,
-        card_id=result.card_id,
-        review_id=result.review_id,
-        reviews_done=result.reviews_done,
-        undoable_review_count=int(undoable_review_count),
-        transient_applied_review_count=result.transient_applied_review_count,
-    )
+    return replace(result, undoable_review_count=int(undoable_review_count))
 
 
 def _head(values: Iterable[int], *, limit: int = 20) -> list[int]:

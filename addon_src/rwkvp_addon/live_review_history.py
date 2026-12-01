@@ -18,7 +18,7 @@ from .live_review_stats import (
 )
 from .progress import CancelledError, ProgressReporter
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 SECONDS_PER_DAY = 86_400
 
 
@@ -68,6 +68,8 @@ class LiveReviewSessionContext:
     allow_same_day_repeats: bool = False
     review_limit: int | None = None
     minimum_review_limit: int = 0
+    # "reviews" or "cards": what the two limits above count.
+    limit_unit: str = "reviews"
     order_index: int | None = None
     model_id: str | None = None
     fsrs_comparison_enabled: bool = True
@@ -89,6 +91,7 @@ class LiveReviewHistorySession:
     fsrs_comparison_enabled: bool
     skipped_count: int
     summary: LiveRetentionSummary
+    limit_unit: str = "reviews"
 
     @property
     def review_count(self) -> int:
@@ -155,13 +158,14 @@ def append_live_review_history_session(
                 allow_same_day_repeats,
                 review_limit,
                 minimum_review_limit,
+                limit_unit,
                 order_index,
                 model_id,
                 fsrs_comparison_enabled,
                 review_count,
                 skipped_count,
                 created_at_ms
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 resolved_session_id,
@@ -173,6 +177,7 @@ def append_live_review_history_session(
                 _bool_int(context.allow_same_day_repeats),
                 _optional_int(context.review_limit),
                 int(context.minimum_review_limit),
+                _limit_unit(context.limit_unit),
                 _optional_int(context.order_index),
                 context.model_id,
                 _bool_int(context.fsrs_comparison_enabled),
@@ -315,6 +320,7 @@ def _ensure_schema(db: sqlite3.Connection) -> None:
             allow_same_day_repeats INTEGER NOT NULL DEFAULT 0,
             review_limit INTEGER,
             minimum_review_limit INTEGER NOT NULL DEFAULT 0,
+            limit_unit TEXT NOT NULL DEFAULT 'reviews',
             order_index INTEGER,
             model_id TEXT,
             fsrs_comparison_enabled INTEGER NOT NULL DEFAULT 1,
@@ -358,6 +364,13 @@ def _ensure_schema(db: sqlite3.Connection) -> None:
         db.execute(
             "ALTER TABLE live_review_reviews "
             "ADD COLUMN randomly_selected INTEGER NOT NULL DEFAULT 0"
+        )
+    # Sessions saved before card limits existed all counted reviews.
+    session_columns = {row[1] for row in db.execute("PRAGMA table_info(live_review_sessions)")}
+    if "limit_unit" not in session_columns:
+        db.execute(
+            "ALTER TABLE live_review_sessions "
+            "ADD COLUMN limit_unit TEXT NOT NULL DEFAULT 'reviews'"
         )
     db.execute(
         """
@@ -408,6 +421,7 @@ def _history_session_from_row(
         allow_same_day_repeats=bool(row["allow_same_day_repeats"]),
         review_limit=_optional_int(row["review_limit"]),
         minimum_review_limit=int(row["minimum_review_limit"]),
+        limit_unit=_limit_unit(row["limit_unit"]),
         order_index=_optional_int(row["order_index"]),
         model_id=row["model_id"],
         fsrs_comparison_enabled=bool(row["fsrs_comparison_enabled"]),
@@ -510,3 +524,8 @@ def _non_negative_int(value) -> int | None:
 
 def _bool_int(value) -> int:
     return 1 if bool(value) else 0
+
+
+def _limit_unit(value) -> str:
+    # Anything else (a hand-edited or future value) reads as the original unit.
+    return "cards" if value == "cards" else "reviews"

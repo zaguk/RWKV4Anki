@@ -98,6 +98,7 @@ def settings_pages(
                             "requiresCurves": option.requires_curves,
                             "requiresV1": option.requires_v1_generation,
                             "v5UnavailableReason": option.v5_unavailable_reason,
+                            "v2oUnavailableReason": option.v2o_unavailable_reason,
                             "parentPath": "/".join(option.parent_key_path)
                             if option.parent_key_path
                             else None,

@@ -18,6 +18,7 @@ from .live_review_engine import (
     LiveUndoStatus,
 )
 from .live_review_stats import LiveRetentionSummary, summarize_live_retention_records
+from .review_load_policy import LIMIT_UNIT_CARDS, LIMIT_UNIT_REVIEWS
 
 LIVE_FILTERED_DECK_NAME = "- RWKV Live Session"
 # Anki filtered decks evaluate at most two search terms. One cid per term
@@ -55,6 +56,7 @@ class LiveBridgeResult:
     transient_processed_review_count: int = 0
     undone_review_id: int | None = None
     undone_card_id: int | None = None
+    cards_done: int = 0
 
 
 @dataclass
@@ -63,12 +65,15 @@ class LiveReviewBridgeSession:
     engine: LiveReviewEngine | None = None
     deck_name: str = LIVE_FILTERED_DECK_NAME
     review_limit: int | None = None
+    # "reviews" or "cards": what review_limit counts (see LiveReviewSettings).
+    limit_unit: str = LIMIT_UNIT_REVIEWS
     filtered_deck_id: int | None = None
     fsrs_comparison_enabled: bool = True
     active: bool = True
     current_card_id: int | None = None
     buffered_card_ids: list[int] = field(default_factory=list)
     reviews_done: int = 0
+    cards_done: int = 0
     transient_processed_review_count: int = 0
     refill_latencies_ms: list[float] = field(default_factory=list)
     pre_answer_buffers_by_review_id: dict[int, tuple[int, ...]] = field(
@@ -79,6 +84,16 @@ class LiveReviewBridgeSession:
     pending_pre_answer_undo_target: int | None = None
     current_pre_answer_undo_target: int | None = None
     runtime_session: Any | None = None
+    _answered_card_ids_without_engine: set[int] = field(default_factory=set, repr=False)
+
+    @property
+    def limit_progress(self) -> int:
+        """The count that the session's maximum applies to."""
+
+        return self.cards_done if self.limit_unit == LIMIT_UNIT_CARDS else self.reviews_done
+
+    def review_limit_reached(self) -> bool:
+        return self.review_limit is not None and self.limit_progress >= self.review_limit
 
     def capture_shown_card(
         self,
@@ -168,11 +183,7 @@ class LiveReviewBridgeSession:
 
         undo_target = _last_undo_step(col) if merge_undo else None
 
-        if (
-            answer_status == LiveAnswerStatus.STOPPED_LIMIT
-            or self.review_limit is not None
-            and self.reviews_done >= self.review_limit
-        ):
+        if answer_status == LiveAnswerStatus.STOPPED_LIMIT or self.review_limit_reached():
             self.active = False
             result = self.empty_live_filtered_deck(col)
             bridge_result = LiveBridgeResult(
@@ -180,6 +191,7 @@ class LiveReviewBridgeSession:
                 deck_id=result.deck_id,
                 elapsed_ms=result.elapsed_ms,
                 reviews_done=self.reviews_done,
+                cards_done=self.cards_done,
                 transient_processed_review_count=self.transient_processed_review_count,
             )
             return _with_merged_undo_if_possible(
@@ -237,6 +249,7 @@ class LiveReviewBridgeSession:
                     deck_id=result.deck_id,
                     elapsed_ms=result.elapsed_ms,
                     reviews_done=self.reviews_done,
+                    cards_done=self.cards_done,
                     transient_processed_review_count=(self.transient_processed_review_count),
                     undone_review_id=undone_review_id,
                     undone_card_id=undone_card_id,
@@ -259,6 +272,7 @@ class LiveReviewBridgeSession:
                     deck_id=result.deck_id,
                     elapsed_ms=result.elapsed_ms,
                     reviews_done=self.reviews_done,
+                    cards_done=self.cards_done,
                     transient_processed_review_count=(self.transient_processed_review_count),
                     undone_review_id=undone_review_id,
                     undone_card_id=undone_card_id,
@@ -272,6 +286,7 @@ class LiveReviewBridgeSession:
                     "RWKV could not remove the undone review from its live prediction history."
                 )
             self.reviews_done = int(undo.reviews_done)
+            self.cards_done = int(undo.cards_done)
             self.current_card_id = None
             self.current_pre_answer_undo_target = None
             self.pending_pre_answer_undo_target = None
@@ -456,6 +471,7 @@ class LiveReviewBridgeSession:
             elapsed_ms=elapsed_ms,
             merged_undo=merged_undo,
             reviews_done=self.reviews_done,
+            cards_done=self.cards_done,
             transient_processed_review_count=self.transient_processed_review_count,
         )
 
@@ -476,6 +492,7 @@ class LiveReviewBridgeSession:
             deck_id=self.filtered_deck_id,
             elapsed_ms=elapsed_ms,
             reviews_done=self.reviews_done,
+            cards_done=self.cards_done,
             transient_processed_review_count=self.transient_processed_review_count,
         )
 
@@ -535,7 +552,9 @@ class LiveReviewBridgeSession:
             "filtered_deck_id": self.filtered_deck_id,
             "deck_name": self.deck_name,
             "review_limit": self.review_limit,
+            "limit_unit": self.limit_unit,
             "reviews_done": int(self.reviews_done),
+            "cards_done": int(self.cards_done),
             "transient_processed_review_count": int(self.transient_processed_review_count),
             "current_card_id": self.current_card_id,
             "buffered_card_ids": [int(card_id) for card_id in self.buffered_card_ids],
@@ -936,16 +955,20 @@ class LiveReviewBridgeSession:
     ) -> LiveAnswerResult:
         if self.engine is None:
             self.reviews_done += 1
+            self._answered_card_ids_without_engine.add(int(card_id))
+            self.cards_done = len(self._answered_card_ids_without_engine)
             return LiveAnswerResult(
                 status=LiveAnswerStatus.RECORDED,
                 card_id=int(card_id),
                 reviews_done=self.reviews_done,
+                cards_done=self.cards_done,
             )
         answer = self.engine.record_answer(
             card_id,
             review_row=review_row,
         )
         self.reviews_done = int(answer.reviews_done)
+        self.cards_done = int(answer.cards_done)
         return answer
 
     def _process_answer_review_row(
@@ -983,6 +1006,7 @@ class LiveReviewBridgeSession:
             status=status,
             deck_id=self.filtered_deck_id,
             reviews_done=self.reviews_done,
+            cards_done=self.cards_done,
             transient_processed_review_count=self.transient_processed_review_count,
         )
 
@@ -1004,6 +1028,7 @@ class LiveReviewBridgeSession:
             elapsed_ms=elapsed_ms,
             merged_undo=merged_undo,
             reviews_done=self.reviews_done,
+            cards_done=self.cards_done,
             transient_processed_review_count=self.transient_processed_review_count,
         )
 
@@ -1029,6 +1054,7 @@ def create_live_review_bridge_with_candidates(
         engine=engine,
         deck_name=deck_name,
         review_limit=engine_settings.review_limit,
+        limit_unit=engine_settings.limit_unit,
         fsrs_comparison_enabled=fsrs_comparison_enabled,
     )
 

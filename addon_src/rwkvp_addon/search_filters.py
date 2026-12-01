@@ -1,5 +1,10 @@
 from __future__ import annotations
 
+# Anki adds these terms whenever it gathers cards into a filtered deck, so a
+# card that is buried or already in another filtered deck can never be moved
+# into a new one. Searches that pick cards for a filtered deck exclude them too.
+ANKI_FILTERED_DECK_GATHER_EXCLUSIONS = "-is:buried -deck:filtered"
+
 
 def required_search_with_filter(base_search: str, extra_search: str | None = None) -> str:
     """Return a search that requires both the base query and the user filter.

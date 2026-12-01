@@ -6,7 +6,19 @@ from typing import TypeVar
 
 DEFAULT_MINIMUM_RETENTION_STEP = 0.02
 
+# What a Live Session's minimum and maximum count: every answer, or each card
+# once however often it is answered in the session.
+LIMIT_UNIT_REVIEWS = "reviews"
+LIMIT_UNIT_CARDS = "cards"
+LIMIT_UNITS = (LIMIT_UNIT_REVIEWS, LIMIT_UNIT_CARDS)
+
 CandidateT = TypeVar("CandidateT")
+
+
+def validate_limit_unit(value: object) -> str:
+    if value not in LIMIT_UNITS:
+        raise ValueError("The session limit must count reviews or cards.")
+    return str(value)
 
 
 def validate_random_card_percent(value: object) -> float:

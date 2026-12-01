@@ -46,8 +46,11 @@ from ..glossary import GlossaryRenderer
 from ..live_prediction_benchmark import open_live_prediction_benchmark_session
 from ..metrics import MetricResult
 from ..model_generation import (
+    FRESH_INSTALL_MODEL_GENERATION,
     MODEL_GENERATIONS,
     V1_MODEL_GENERATION,
+    generations_offered_for_comparison,
+    model_generation_choice_label,
     model_generation_label,
     model_generation_supports_curves,
     normalize_model_generation,
@@ -80,6 +83,7 @@ from ..rwkv_performance_modes import (
     PROCESS_MANY_FAST_MODE,
     prediction_mode_label,
     prediction_mode_math,
+    process_many_uses_gpu,
 )
 from ..rwkv_processing import (
     _begin_bulk_gpu_process,
@@ -114,9 +118,9 @@ from ..setup_wizard_benchmarks import (
 from ..speed_test import (
     ProcessManyCurveSpeedTestResult,
     capped_curve_speed_test_rows,
+    predictable_state_backed_card_ids,
     run_process_many_curve_speed_test,
     speed_test_checkpoint_is_usable,
-    state_backed_prediction_card_ids,
 )
 from ..state_comparison import (
     ImmediateStateComparisonMeasurement,
@@ -130,6 +134,8 @@ from ..state_comparison import (
     run_immediate_state_comparison,
 )
 from ..timestamp_context import millisecond_aligned_timestamp_seconds
+from ..v2o_inputs import V2oInputContext
+from ..v2o_runtime import rebuild_v2o_with_fallback
 from .background_stages import ProgressStage, run_background_stages
 from .web_dialog import widget_uses_dark_palette
 
@@ -328,11 +334,32 @@ class SetupWizardController:
 
     @property
     def generation_model_ids(self) -> dict[str, tuple[str, ...]]:
+        """The generations Setup offers, compares and can select.
+
+        A deprecated generation is among them only for someone who was using it
+        when Setup opened, so Setup never moves anyone else onto it.
+        """
+
+        config = (
+            self.session.entry_config
+            if self.session is not None
+            else getattr(self.dialog, "_draft", {})
+        )
+        offered = generations_offered_for_comparison(
+            MODEL_GENERATIONS, in_use=(configured_model_generation(config),)
+        )
         return {
             generation: model_ids
-            for generation in MODEL_GENERATIONS
+            for generation in offered
             if (model_ids := self._model_ids_for_generation(generation))
         }
+
+    def _offered_generations_text(self) -> str:
+        """The offered generations as running text: "v1 and v2o", "v1, v2o and v5o (deprecated)"."""
+        labels = [model_generation_choice_label(g) for g in self.generation_model_ids]
+        if len(labels) < 2:
+            return "".join(labels)
+        return f"{', '.join(labels[:-1])} and {labels[-1]}"
 
     def _model_ids_for_generation(self, model_generation: object) -> tuple[str, ...]:
         generation = normalize_model_generation(model_generation)
@@ -382,7 +409,10 @@ class SetupWizardController:
             )
 
     def _recommended_generation(self) -> str:
+        """v2o for Immediate predictions when bundled (D2), otherwise v1."""
         generations = self.generation_model_ids
+        if FRESH_INSTALL_MODEL_GENERATION in generations:
+            return FRESH_INSTALL_MODEL_GENERATION
         if V1_MODEL_GENERATION in generations:
             return V1_MODEL_GENERATION
         if not generations:
@@ -710,11 +740,11 @@ class SetupWizardController:
         session = self._require_session()
         session.immediate_enabled = bool(enabled)
         if enabled:
-            # Immediate-only setup deliberately starts on the newer generation.
-            # Start with V1; the later accuracy comparison can select V5.
+            # Immediate-only setup starts on the recommended generation (v2o when
+            # bundled, v2o goal D2); the accuracy comparison can select another.
             session.curves_enabled = None
             self._select_model_generation(
-                V1_MODEL_GENERATION,
+                self._recommended_generation(),
                 use_default_model=True,
             )
             session.working_config = apply_setup_feature_choices(
@@ -760,8 +790,11 @@ class SetupWizardController:
                     "CPU Fast is the only available mode for both jobs, so this test "
                     "calibrates performance rather than choosing between modes. "
                 )
+            default_label = model_generation_label(
+                self._require_session().working_config.get(MODEL_GENERATION_CONFIG_KEY)
+            )
             text = glossary.render(
-                "Setup will use RWKV V1 by default and measure CPU Fast for two jobs: "
+                f"Setup will use RWKV {default_label} by default and measure CPU Fast for two jobs: "
                 "State Building with a sample "
                 "of up to 10,000 reviews, and a between-review Live Session update "
                 "using up to 1,000 reviewed cards. "
@@ -840,8 +873,9 @@ class SetupWizardController:
             f"{glossary.render(' estimates how a card’s retrievability is expected to change as time passes after an answer. It adds stability, suggested interval, and graph details to Card Info.')}</p>"
             f'<p class="setup-copy">{glossary.render("On benchmark data, it has outperformed known FSRS versions at both short and long intervals.")}</p>'
             '<div class="setup-callout warning"><strong>Generation tradeoff:</strong> '
-            'enabling forgetting curves locks this setup to RWKV V1. For Immediate '
-            'predictions, compare V1 and V5 using your review history.</div>'
+            'enabling forgetting curves locks this setup to RWKV v1. For Immediate '
+            f'predictions, compare {html.escape(self._offered_generations_text())} using '
+            'your review history.</div>'
             '<div class="setup-callout warning">This feature has received less add-on '
             "testing than RWKV Immediate and can sometimes produce surprising results.</div>"
             + cpu_note
@@ -849,7 +883,7 @@ class SetupWizardController:
                 (
                     (
                         "Yes, calculate forgetting curves",
-                        "Use RWKV V1, turn on curve calculation, and enable all curve-related Card Info fields.",
+                        "Use RWKV v1, turn on curve calculation, and enable all curve-related Card Info fields.",
                         "curves-yes",
                     ),
                     (
@@ -870,7 +904,7 @@ class SetupWizardController:
             self._select_model_generation(V1_MODEL_GENERATION)
         elif session.immediate_enabled:
             self._select_model_generation(
-                V1_MODEL_GENERATION,
+                self._recommended_generation(),
                 use_default_model=True,
             )
         session.working_config = apply_setup_feature_choices(
@@ -979,9 +1013,9 @@ class SetupWizardController:
                 model_generation=model_generation,
             )
             all_card_ids = sorted(int(card_id) for card_id in find_cards(col, ""))
-            eligible_ids = state_backed_prediction_card_ids(
+            eligible_ids = predictable_state_backed_card_ids(
                 all_card_ids,
-                review_load.review_data.last_by_card,
+                review_load.review_data,
             )
             selected_ids = eligible_ids[:_MAX_TUNED_PREDICTION_CARDS]
             target_timestamp = millisecond_aligned_timestamp_seconds(
@@ -1147,27 +1181,37 @@ class SetupWizardController:
                     state_precision=state_precision(self._require_session().working_config),
                     gpu_prediction_math=prediction_mode_math(self._default_prediction_mode()),
                 )
-                use_gpu = _begin_bulk_gpu_process(
-                    runtime,
-                    process_many_mode=process_many_mode,
-                    row_count=len(input_data.process_rows),
-                )
-                try:
-                    process_history_state_only(
+                if isinstance(input_context, V2oInputContext):
+                    # A v2o runtime starts from a whole-collection replay (D18):
+                    # RWKV-SRS refuses incremental processing on an empty one.
+                    rebuild_v2o_with_fallback(
+                        runtime,
                         input_data.process_rows,
-                        process=lambda chunk: _runtime_process_many(
-                            runtime,
-                            list(chunk),
-                            return_curves=False,
-                            use_gpu=use_gpu,
-                            input_context=input_context,
-                        ),
-                        progress=progress,
-                        label="Preparing temporary prediction data",
+                        input_context,
+                        use_gpu=process_many_uses_gpu(process_many_mode),
                     )
-                finally:
-                    if use_gpu:
-                        _finish_bulk_gpu_process(runtime)
+                else:
+                    use_gpu = _begin_bulk_gpu_process(
+                        runtime,
+                        process_many_mode=process_many_mode,
+                        row_count=len(input_data.process_rows),
+                    )
+                    try:
+                        process_history_state_only(
+                            input_data.process_rows,
+                            process=lambda chunk: _runtime_process_many(
+                                runtime,
+                                list(chunk),
+                                return_curves=False,
+                                use_gpu=use_gpu,
+                                input_context=input_context,
+                            ),
+                            progress=progress,
+                            label="Preparing temporary prediction data",
+                        )
+                    finally:
+                        if use_gpu:
+                            _finish_bulk_gpu_process(runtime)
 
                 def open_session(rows, mode, _batch_size, refresh_limit):
                     return open_live_prediction_benchmark_session(
@@ -1423,7 +1467,7 @@ class SetupWizardController:
             self._select_model_generation(V1_MODEL_GENERATION)
         elif session.immediate_enabled:
             self._select_model_generation(
-                V1_MODEL_GENERATION,
+                self._recommended_generation(),
                 use_default_model=True,
             )
         session.working_config = apply_setup_feature_choices(
@@ -1530,7 +1574,7 @@ class SetupWizardController:
                     ),
                     (
                         "Test RWKV Generations",
-                        "Compare the default bundled models from V1 and V5 using the selected deleted-card history setting.",
+                        f"Compare the default bundled models from {self._offered_generations_text()} using the selected deleted-card history setting.",
                         "optimize-generations-only",
                         generation_disabled_reason,
                     ),
@@ -1674,7 +1718,7 @@ class SetupWizardController:
         if session.curves_enabled:
             return (
                 "Unavailable because this setup enables RWKV Forgetting Curves, "
-                "which lock the generation to V1."
+                "which lock the generation to v1."
             )
         if require_multiple and len(self.generation_model_ids) < 2:
             return "Unavailable because fewer than two RWKV generations are bundled."
@@ -1841,15 +1885,22 @@ class SetupWizardController:
             else "without deleted-card history"
         )
         candidates = ", ".join(
-            f"{model_generation_label(generation)} ({self._default_model_id_for_generation(generation)})"
+            f"{model_generation_choice_label(generation)} "
+            f"({self._default_model_id_for_generation(generation)})"
             for generation in self.generation_model_ids
         )
+        comparison_copy = (
+            "Setup will compare the default bundled model from each RWKV generation on a "
+            "common current-card scoring set, using the selected deleted-card history setting."
+        )
+        if "v5o" in self.generation_model_ids:
+            comparison_copy += " v5o preserves unscored initial answers."
         body = (
-            f'<p class="setup-copy">{glossary.render("Setup will compare the default bundled model from each RWKV generation on a common current-card scoring set, using the selected deleted-card history setting. V5 preserves unscored initial answers.")}</p>'
+            f'<p class="setup-copy">{glossary.render(comparison_copy)}</p>'
             f'<p class="setup-copy">Candidates: <strong>{html.escape(candidates)}</strong>, '
             f"{html.escape(history_policy)}. Each runtime is released before "
             "the next generation is tested.</p>"
-            f'<p class="setup-copy">{glossary.render("The generation with the lowest LogLoss shown to four decimal places wins. RMSE(bins) breaks a LogLoss tie; if both scores tie, Setup prefers V1. Lower scores are better.")}</p>'
+            f'<p class="setup-copy">{glossary.render("The generation with the lowest LogLoss shown to four decimal places wins. RMSE(bins) breaks a LogLoss tie; if both scores tie, Setup prefers v1. Lower scores are better.")}</p>'
             + self._generation_retention_notice()
         )
         self._show(
@@ -1858,7 +1909,11 @@ class SetupWizardController:
             body,
             self._buttons(
                 *(
-                    (f"Use {model_generation_label(g)}", f"choose-generation-{g}", "secondary")
+                    (
+                        f"Use {model_generation_choice_label(g)}",
+                        f"choose-generation-{g}",
+                        "secondary",
+                    )
                     for g in self.generation_model_ids
                 ),
                 ("Compare Generations", "run-generation-test", "primary"),
@@ -1905,6 +1960,11 @@ class SetupWizardController:
                 v5o_review_data=self._collect_v5_comparison_data(
                     col, store, include_deleted_reviews=include_deleted,
                 ),
+                # One history policy: the loader applies it, as for v5o.
+                v2o_review_data=self._collect_v2o_comparison_data(
+                    col, store, include_deleted_reviews=include_deleted,
+                ),
+                v2o_rows_follow_policy=True,
             )
             progress.update(2, 2, "Generation comparison ready")
             return _ComparisonInput(plan)
@@ -1928,10 +1988,15 @@ class SetupWizardController:
             for measurement in result.measurements
         }
         default_generation = self._recommended_generation()
+        # The tie-break default is the recommended generation when it was
+        # measured, otherwise the first (baseline) measurement.
         default_measurement = next(
-            measurement
-            for measurement in result.measurements
-            if measurement.model_generation == default_generation
+            (
+                measurement
+                for measurement in result.measurements
+                if measurement.model_generation == default_generation
+            ),
+            result.measurements[0],
         )
         selection = select_metric_winner(
             metrics,
@@ -2075,7 +2140,11 @@ class SetupWizardController:
             col,
             store,
             exclude_deleted_card_revlogs=False,
-            **({"model_generation": "v5o"} if model_generation == "v5o" else {}),
+            # v5o and v2o prepare their own history contracts (v2o: every raw row).
+            **(
+                {"model_generation": model_generation}
+                if model_generation in {"v5o", "v2o"} else {}
+            ),
         )
         current_rows, adjustment = current_review_rows_from_included_history(
             data.rows,
@@ -2178,7 +2247,7 @@ class SetupWizardController:
         body = (
             f'<p class="setup-copy">Setup will build and score all {combination_count:,} '
             f"{glossary.render('valid combinations of RWKV generation, its bundled RWKV models, and the setting for deleted-card history. Models are tested only with the generation they belong to. Each runtime is released before the next combination is tested.')}</p>"
-            f'<p class="setup-copy">{glossary.render("The lowest LogLoss shown to four decimal places wins. RMSE(bins) breaks a LogLoss tie; if both metrics tie, the smaller expected checkpoint wins. If every value still ties, Setup prefers V1’s default model without deleted-card history.")}</p>'
+            f'<p class="setup-copy">{glossary.render("The lowest LogLoss shown to four decimal places wins. RMSE(bins) breaks a LogLoss tie; if both metrics tie, the smaller expected checkpoint wins. If every value still ties, Setup prefers v1’s default model without deleted-card history.")}</p>'
             + self._generation_retention_notice()
         )
         self._show(
@@ -2229,6 +2298,19 @@ class SetupWizardController:
                 v5o_review_data=self._collect_v5_comparison_data(
                     col, store, include_deleted_reviews=True,
                 ),
+                v2o_review_data=self._collect_v2o_comparison_data(
+                    col, store, include_deleted_reviews=True,
+                ),
+                # Both history policies are compared. When deleted-card reviews
+                # exist, v2o's history without them is loaded as well, so that
+                # no variant filters the whole history row by row (D32).
+                v2o_current_review_data=(
+                    self._collect_v2o_comparison_data(
+                        col, store, include_deleted_reviews=False,
+                    )
+                    if len(all_rows) != len(current_rows)
+                    else None
+                ),
             )
             progress.update(2, 2, "Full accuracy comparison ready")
             return _ComparisonInput(plan)
@@ -2254,13 +2336,20 @@ class SetupWizardController:
             for measurement in result.measurements
         }
         default_generation = self._recommended_generation()
-        default_model = self._default_model_id_for_generation(default_generation)
+        default_model = (
+            self._default_model_id_for_generation(default_generation)
+            if self._model_ids_for_generation(default_generation)
+            else ""
+        )
         default_measurement = next(
-            measurement
-            for measurement in result.measurements
-            if measurement.model_generation == default_generation
-            if measurement.model_id == default_model
-            and not measurement.include_deleted_reviews
+            (
+                measurement
+                for measurement in result.measurements
+                if measurement.model_generation == default_generation
+                if measurement.model_id == default_model
+                and not measurement.include_deleted_reviews
+            ),
+            result.measurements[0],
         )
         selection = select_metric_winner(
             metrics,
@@ -2285,7 +2374,7 @@ class SetupWizardController:
         if not valid_keys:
             selection_copy = (
                 "No combination produced usable metrics. Setup retained the default "
-                "V1 model without deleted-card history."
+                "v1 model without deleted-card history."
             )
             callout_class = "warning"
         elif len(valid_keys) == 1:
@@ -2350,7 +2439,7 @@ class SetupWizardController:
                 'generation comparisons save one checkpoint and Immediate evaluation cache '
                 'per generation; Test All keeps the best candidate in each generation. '
                 'These replace previous checkpoints and remain even if you abandon Setup. '
-                'V1 curve features require rebuilding with curves enabled.</p>'
+                'v1 curve features require rebuilding with curves enabled.</p>'
             )
         return '<p class="setup-copy">Comparison states are temporary; no checkpoints are saved.</p>'
 
@@ -3309,7 +3398,16 @@ class SetupWizardController:
 
     def _history_generation_kwargs(self) -> dict[str, str]:
         generation = configured_model_generation(self._require_session().working_config)
-        return {"model_generation": generation} if generation == "v5o" else {}
+        return {"model_generation": generation} if generation in {"v5o", "v2o"} else {}
+
+    def _collect_v2o_comparison_data(self, col, store, *, include_deleted_reviews: bool):
+        """v2o history loaded under one history policy, as the v5o one is."""
+        if "v2o" not in self.generation_model_ids:
+            return None
+        return load_review_data_from_collection(
+            col, store, exclude_deleted_card_revlogs=not include_deleted_reviews,
+            model_generation="v2o",
+        )
 
     def _collect_v5_comparison_data(self, col, store, *, include_deleted_reviews: bool):
         if "v5o" not in self.generation_model_ids:

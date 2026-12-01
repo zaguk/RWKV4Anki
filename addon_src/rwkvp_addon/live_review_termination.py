@@ -110,6 +110,74 @@ class LiveReviewLifecycleTrace:
         return round(elapsed * 1_000.0, 3)
 
 
+def newest_review_bounding_an_answer(
+    *,
+    card_latest_review_id: object = None,
+    checkpoint_last_review_id: object = None,
+    raw_collection: bool,
+) -> int | None:
+    """The newest already-known review that a new Live answer must not be older than.
+
+    Review IDs are the answer times in milliseconds. Every generation needs a
+    card's new answer to be newer than that card's last known review. A
+    generation that reads the raw collection processes all rows in the order of
+    their IDs, so the last processed row of the whole checkpoint bounds every
+    answer as well (RWKV-SRS refuses an older one).
+    """
+
+    candidates = [card_latest_review_id]
+    if raw_collection:
+        candidates.append(checkpoint_last_review_id)
+    known = [int(value) for value in candidates if isinstance(value, int) and value > 0]
+    return max(known) if known else None
+
+
+def answer_before_processed_review_message(
+    *,
+    answer_time_ms: int,
+    newest_review_id: int | None,
+    format_time: Callable[[int], str] | None = None,
+) -> str | None:
+    """Explain a Live answer that is dated before a review RWKV already holds.
+
+    ``None`` when the clock is not the reason. This is the one cause the user
+    can act on: a review synced from a device whose clock runs ahead, or a
+    wrong date or time on this device (v2o goal D32).
+    """
+
+    if newest_review_id is None or int(answer_time_ms) >= int(newest_review_id):
+        return None
+    describe = format_time or _local_time_text
+    newest = describe(int(newest_review_id))
+    gap = _approximate_duration((int(newest_review_id) - int(answer_time_ms)) / 1_000.0)
+    return (
+        "RWKV Live Session stopped because this answer is dated earlier than a review "
+        "RWKV has already processed.\n\n"
+        f"That review is dated {newest}. This device's clock read "
+        f"{describe(int(answer_time_ms))} when you answered, {gap} earlier. This happens "
+        "after syncing a review from a device whose clock runs ahead, or when the date "
+        "or time on this device is wrong.\n\n"
+        "Anki saved your answer. RWKV processes reviews in the order of their times, so "
+        f"a Live Session on this device works again once its clock has passed {newest}."
+    )
+
+
+def _local_time_text(timestamp_ms: int) -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(int(timestamp_ms) / 1_000.0))
+
+
+def _approximate_duration(seconds: float) -> str:
+    seconds = max(0.0, float(seconds))
+    if seconds < 60:
+        return "less than a minute"
+    for unit, size in (("minute", 60.0), ("hour", 3_600.0), ("day", 86_400.0)):
+        limit = {"minute": 90 * 60.0, "hour": 48 * 3_600.0}.get(unit, math.inf)
+        if seconds < limit:
+            count = max(1, round(seconds / size))
+            return f"about {count} {unit}{'' if count == 1 else 's'}"
+    raise AssertionError("unreachable")
+
+
 def _normalized_label(value: object, *, fallback: str) -> str:
     normalized = str(value).strip()
     return normalized or fallback

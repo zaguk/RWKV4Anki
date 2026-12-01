@@ -160,6 +160,7 @@ class RetrievabilityDialog(WebDialogHost):
                     card_ids,
                     review_load.review_data,
                 ),
+                predictions_only=True,
             )
             try:
                 return self._predict_immediate_retrievability(
@@ -237,6 +238,7 @@ class RetrievabilityDialog(WebDialogHost):
             review_data=review_data,
             target_timestamp_seconds=target_seconds,
             predictor=predictor,
+            is_available=getattr(manager, "prediction_available", None),
         )
 
     def _log_invalid_predictions(

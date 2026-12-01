@@ -66,6 +66,7 @@ class ConfigOption:
     requires_curves: bool = False
     requires_v1_generation: bool = False
     v5_unavailable_reason: str = ""
+    v2o_unavailable_reason: str = ""
     group: str = ""
     subsection: str = ""
     inverted: bool = False
@@ -101,7 +102,7 @@ CONFIG_OPTIONS = (
         "choice",
         "Chooses how RWKV scores large groups of cards for Live Sessions, reports, and "
         "filtered decks. Default: GPU (Full FP16) uses half-precision math for faster "
-        "V1/V5 GPU predictions. Risk: small rounding differences can affect retrievability "
+        "GPU predictions. Risk: small rounding differences can affect retrievability "
         "and ordering near thresholds. GPU uses FP32 math; Fast uses CPU; Oracle is "
         "the reference. State storage and building are unchanged. No rebuild needed. "
         "If FP16 kernels are unavailable, GPU math falls back to FP32; unavailable GPUs "
@@ -244,9 +245,11 @@ CONFIG_OPTIONS = (
         "RWKV Generation",
         "choice",
         "A model generation is a version of RWKV's architecture and review-history "
-        "inputs. V5 support RWKV Immediate; choose V1 to use RWKV Forgetting Curve "
-        "features. Each generation has its own checkpoint; compatible saved state is "
-        "reused when you switch back. Compare Generations tests each generation's default model.",
+        "inputs. v2o and v5o support RWKV Immediate; choose v1 to use RWKV Forgetting Curve "
+        "features. v2o reads Anki's raw review log and card list and derives its own inputs; "
+        "it cannot predict a card until it has a learning review. Each generation has its "
+        "own checkpoint; compatible saved state is reused when you switch back. Compare "
+        "Generations tests each generation's default model.",
         group="RWKV State Settings",
         comparison="generations",
         checkpoint_rebuild_required=True,
@@ -391,6 +394,10 @@ CONFIG_OPTIONS = (
         group="Live Session Settings",
         profile_scoped=True,
         checkpoint_rebuild_required=True,
+        v2o_unavailable_reason=(
+            "RWKV v2o reads Anki's raw review log and classifies filtered and cram "
+            "reviews itself, so this interpretation does not apply to v2o."
+        ),
     ),
     ConfigOption(
         "Advanced",
@@ -423,8 +430,8 @@ CONFIG_OPTIONS = (
         "bool",
         "Shows the Behavior Lab simulator in the RWKV menus in Anki's main window and "
         "Browse window. It can compare how hypothetical review sequences affect a card "
-        "and related cards. Behavior Lab currently supports RWKV V1 only; its simulated "
-        "inputs and results still need to be adapted for V5.",
+        "and related cards. Behavior Lab currently supports RWKV v1 only; its simulated "
+        "inputs and results still need to be adapted for v2o and v5o.",
         requires_v1_generation=True,
         group="Functionality",
     ),

@@ -6,10 +6,13 @@ from aqt import mw
 
 from ..checkpoint_manager import (
     CheckpointCacheBindingError,
+    ContinuedCheckpointError,
+    DayBoundaryChangedError,
     InconsistentCheckpointError,
     LegacyCheckpointError,
     MissingCheckpointError,
     StaleCheckpointDataError,
+    UnusableCheckpointError,
 )
 from ..runtime import manager_for_mw
 from .web_message import (
@@ -34,12 +37,15 @@ def handle_checkpoint_failure(
     parent,
     on_decline: Callable[[], None] | None = None,
 ) -> None:
-    if isinstance(exc, LegacyCheckpointError):
+    if isinstance(exc, (LegacyCheckpointError, ContinuedCheckpointError)):
+        # Only a rebuild helps. These two kinds say what is wrong themselves.
         ask_web_confirmation(
             parent=parent,
             title="RWKV",
             message=(
-                "This RWKV checkpoint uses an obsolete storage format or model "
+                f"{exc} Rebuild the checkpoint from Anki's review history now?"
+                if isinstance(exc, (UnusableCheckpointError, ContinuedCheckpointError))
+                else "This RWKV checkpoint uses an obsolete storage format or model "
                 "reference and cannot be used by this add-on. Rebuild it from "
                 "Anki's review history now?"
             ),
@@ -71,13 +77,23 @@ def handle_checkpoint_failure(
         )
         return
     if isinstance(exc, InconsistentCheckpointError):
-        message = (
-            "The RWKV checkpoint cache is missing data expected by this add-on "
-            "version. Continuing may make predictions less accurate until you rebuild."
-            if isinstance(exc, StaleCheckpointDataError)
-            else "The RWKV checkpoint is inconsistent with current review history. "
-            "Continuing may make predictions less accurate."
-        )
+        if isinstance(exc, StaleCheckpointDataError):
+            message = (
+                "The RWKV checkpoint cache is missing data expected by this add-on "
+                "version. Continuing may make predictions less accurate until you rebuild."
+            )
+        elif isinstance(exc, DayBoundaryChangedError):
+            message = (
+                "Anki's start of day has changed since this RWKV checkpoint was built "
+                "(rollover hour, time zone or daylight saving time), and some reviews now "
+                "fall on a different day. Continuing keeps the old start of day and may "
+                "make predictions less accurate."
+            )
+        else:
+            message = (
+                "The RWKV checkpoint is inconsistent with current review history. "
+                "Continuing may make predictions less accurate."
+            )
         ask_web_choice(
             parent=parent,
             title="RWKV",

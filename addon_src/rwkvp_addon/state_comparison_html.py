@@ -59,7 +59,7 @@ def render_immediate_state_comparison_html(
         "intensity reaches its maximum at 10%.",
         (
             "Saved one checkpoint and Immediate evaluation cache per generation. "
-            "Retained candidates are marked in the table. V1 curve features require "
+            "Retained candidates are marked in the table. v1 curve features require "
             "rebuilding with curves enabled."
             if result.retained_variant_keys else
             "Each comparison uses disposable state and leaves your saved checkpoint unchanged."

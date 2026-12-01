@@ -35,10 +35,13 @@ from .rwkv_processing import (
     PROCESS_MANY_CHUNK_SIZE,
     PROCESS_MANY_THREADS,
     new_rwkvp_runtime,
+    runtime_gpu_preflight,
     runtime_predict_many_input,
     runtime_process_many_input,
 )
 from .rwkv_runtime_resources import release_runtime_resources
+from .v2o_inputs import V2oInputContext
+from .v2o_runtime import rebuild_v2o_collection
 from .v5o_review_rows import V5oInputContext, exact_i64
 
 PRECISION_COMPARISON_REPETITIONS = 5
@@ -132,7 +135,13 @@ def state_precision_comparison_plan(
         target = max(target, int(review_data.rows[-1]["review_id"]))
     current_processed = sorted(set(review_data.cards).intersection(review_data.last_by_card))
     context = input_context_for_generation(review_data, model_generation)
-    if isinstance(context, V5oInputContext):
+    if isinstance(context, V2oInputContext):
+        # Only cards v2o can predict (a learn start, D10).
+        queries = [
+            {"card_id": card_id, "target_timestamp_ms": target}
+            for card_id in current_processed if context.prediction_available(card_id)
+        ]
+    elif isinstance(context, V5oInputContext):
         queries = [
             {"card_id": card_id, "target_timestamp_ms": target,
              "rollover_phase_ms": context.rollover_phase_ms}
@@ -239,6 +248,19 @@ def run_state_precision_comparison(
 
 def _build_state(runtime, plan, progress, precision) -> array:
     predictions = array("d")
+    if isinstance(plan.input_context, V2oInputContext):
+        # v2o builds by whole-snapshot replay (v2o goal D18), one native call.
+        progress.update(0, len(plan.rows), f"{precision.upper()}: building state")
+        records = rebuild_v2o_collection(
+            runtime, plan.rows, plan.input_context,
+            mode=plan.process_many_mode, num_threads=PROCESS_MANY_THREADS,
+        )
+        predictions.extend(
+            math.nan if value is None else float(value)
+            for value in records.immediate_predictions
+        )
+        progress.update(len(predictions), len(plan.rows), f"{precision.upper()}: building state")
+        return predictions
     for start in range(0, len(plan.rows), PROCESS_MANY_CHUNK_SIZE):
         progress.check_cancelled()
         chunk = plan.rows[start:start + PROCESS_MANY_CHUNK_SIZE]
@@ -329,7 +351,7 @@ def _score_paired(plan, builds, progress) -> tuple[StatePrecisionMeasurement, ..
 
 
 def _require_gpu_mode(runtime, mode: str, operation: str) -> None:
-    if mode == "gpu" and not runtime.gpu_available(operation):
+    if mode == "gpu" and not runtime_gpu_preflight(runtime, operation):
         raise RuntimeError(
             f"GPU {operation} is unavailable; precision comparison was not run on CPU."
         )
@@ -350,11 +372,11 @@ def _check_checkpoint_space(runtime, rows, path: Path, *, canonical_bytes: int) 
     expected = getattr(runtime, "expected_checkpoint_size", None)
     expected_bytes = None
     if getattr(runtime, "model_version", None) == "v5o":
-        # Native API 76's facade exposes this method for V5, but the native
-        # estimator remains V1-only. Preserve the conservative full-FP32
+        # Native API 76's facade exposes this method for v5o, but the native
+        # estimator remains v1-only. Preserve the conservative full-FP32
         # estimate, never below the actually measured tensor payload. The
         # standard free-space margin is applied by the guard below; actual
-        # serialized bytes (including V5 compact metadata) are measured later.
+        # serialized bytes (including v5o compact metadata) are measured later.
         estimate = estimate_rust_checkpoint_storage(rows)
         expected_bytes = max(estimate.estimated_checkpoint_bytes, canonical_bytes)
     elif callable(expected):
@@ -399,4 +421,8 @@ def _validate_plan(plan: StatePrecisionComparisonPlan) -> None:
     if model_generation_uses_v5o(plan.model_generation) and (
         plan.calculate_curves or not isinstance(plan.input_context, V5oInputContext)
     ):
-        raise ValueError("V5 precision comparison requires retained history and no curves.")
+        raise ValueError("v5o precision comparison requires retained history and no curves.")
+    if plan.model_generation == "v2o" and (
+        plan.calculate_curves or not isinstance(plan.input_context, V2oInputContext)
+    ):
+        raise ValueError("v2o precision comparison requires raw-collection history and no curves.")

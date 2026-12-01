@@ -21,6 +21,16 @@ ADDON_PACKAGE = "RWKV4Anki"
 ADDON_NAME = "RWKV4Anki"
 DEFAULT_MODEL_ID = "RWKV_trained_on_101_4999"
 V5O_MODEL_ID = "v5o-a"
+# v2o's model set (RWKV-SRS rwkv-p-v2o-e15 / rwkv-p-v2o). The add-on IDs are the
+# artifact file stems, deliberately distinct from the retired earlier model's ID.
+V2O_MODEL_ID = "v2o-w1-9000e15"
+V2O_MODEL_IDS = (V2O_MODEL_ID, "v2o-w1-9000")
+V2O_MODEL_SHA256 = {
+    "v2o-w1-9000e15": "4907f5fb8e012bdc1fd3da9792a9fe796d16531a621c56a6fa284c7b92c75fec",
+    "v2o-w1-9000": "95d22635a56b54fefabccba418a08040c96ac982b6bc7bbaee1be606c2ac5711",
+}
+# The unrelated earlier v2o, removed in e041a17. Never read as current v2o data.
+RETIRED_V2O_MODEL_ID = "rwkv-p-v2o"
 RWKV_SRS_TORCH_SEED = 12345
 CHECKPOINT_SAVE_INTERVAL = 1000
 PREDICT_BATCH_SIZE = 192

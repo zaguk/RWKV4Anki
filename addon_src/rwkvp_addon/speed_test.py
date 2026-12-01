@@ -16,6 +16,8 @@ from .rwkv_performance_modes import (
     predict_many_uses_gpu,
     prediction_mode_label,
 )
+from .v2o_history import V2O_HISTORY_GENERATION
+from .v2o_inputs import V2oAvailability
 
 PREDICT_MANY_SPEED_TEST_SIZES = (256, 512, 1024, 2048, 4096, 8192, 16384, 32768)
 PREDICT_MANY_SPEED_TEST_ORACLE_MAX_CARDS = 4096
@@ -224,6 +226,24 @@ def state_backed_prediction_card_ids(
         for card_id in sorted({int(card_id) for card_id in collection_card_ids})
         if card_id in processed
     )
+
+
+def predictable_state_backed_card_ids(
+    collection_card_ids: Iterable[int],
+    review_data: Any,
+) -> tuple[int, ...]:
+    """State-backed cards that the history's generation can predict at all.
+
+    v2o predicts a card only after a learning step (RWKV-SRS's retained-answer
+    rule). A reviewed card without one, such as a card imported with its
+    scheduling, has no prediction and cannot be a benchmark candidate.
+    """
+
+    card_ids = state_backed_prediction_card_ids(collection_card_ids, review_data.last_by_card)
+    if getattr(review_data, "history_generation", None) != V2O_HISTORY_GENERATION:
+        return card_ids
+    availability = V2oAvailability.from_rows(review_data.rows)
+    return tuple(card_id for card_id in card_ids if availability.is_available(card_id))
 
 
 def capped_process_speed_test_rows(

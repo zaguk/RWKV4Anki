@@ -104,7 +104,7 @@ class GenerationEvaluation:
 
     def _new_manager(self, store: ProfileStore, *, preserve_curves: bool = False):
         specs = (PER_REVIEW_CACHE_SPEC,)
-        # Keep a saved V1 curve stream current when updating its Immediate cache.
+        # Keep a saved v1 curve stream current when updating its Immediate cache.
         # Fresh Immediate comparisons need only the Immediate stream.
         if (
             preserve_curves
@@ -381,7 +381,7 @@ def compare_generation_predictions(
 ) -> GenerationEvaluationResults:
     """Use the same eligible review IDs, scopes and outcomes for both models.
 
-    V5 anchors can have no prediction and each generation has its own history
+    v5o anchors can have no prediction and each generation has its own history
     preprocessing. Intersect finite predictions as well as time-series targets;
     otherwise the two columns can silently score different cohorts.
     """

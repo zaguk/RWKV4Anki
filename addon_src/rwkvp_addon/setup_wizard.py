@@ -32,7 +32,7 @@ from .config_options import (
 )
 from .metrics import MetricResult
 from .model_generation import (
-    model_generation_label,
+    model_generation_choice_label,
     model_generation_supports_curves,
 )
 from .rwkv_performance_modes import PREDICT_MANY_FAST_MODE, prediction_mode_label
@@ -105,8 +105,8 @@ def apply_setup_feature_choices(
     The input mapping is the transaction's immutable baseline. Experimental
     curve-dependent features are disabled when curves are disabled, rather than
     merely becoming temporarily ineffective and unexpectedly reappearing later.
-    Behavior Lab remains independent of the curve switch on V1, but is cleared
-    for V5 until its simulation inputs and outputs support that generation.
+    Behavior Lab remains independent of the curve switch on v1, but is cleared
+    for v5o until its simulation inputs and outputs support that generation.
     """
 
     updated = deepcopy(dict(config))
@@ -550,7 +550,7 @@ def _display_option_value(option: ConfigOption, value: object) -> str:
         return str(display_value or "")
     choice = str(display_value or "")
     if option.key_path == (MODEL_GENERATION_CONFIG_KEY,):
-        return model_generation_label(choice)
+        return model_generation_choice_label(choice)
     if option.key_path == (PREDICT_MANY_MODE_CONFIG_KEY,):
         return prediction_mode_label(choice)
     return "GPU" if choice.casefold() == "gpu" else choice.replace("_", " ").title()

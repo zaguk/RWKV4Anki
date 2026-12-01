@@ -5,7 +5,11 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
-from .model_generation import model_generation_supports_curves, model_generation_uses_v5o
+from .model_generation import (
+    model_generation_supports_curves,
+    model_generation_uses_v2o,
+    model_generation_uses_v5o,
+)
 from .review_rows import (
     SECONDS_PER_DAY,
     CardInfo,
@@ -14,7 +18,8 @@ from .review_rows import (
     prediction_row_for_card,
     rwkv_processable_revlog_where_sql,
 )
-from .timestamp_context import rollover_phase_ms_from_next_day_at
+from .timestamp_context import rollover_phase_ms_from_next_day_at, timestamp_ms_from_seconds
+from .v2o_inputs import v2o_query_row
 from .v5o_review_rows import V5oInputContext
 
 
@@ -26,6 +31,9 @@ class CardInfoRetrievabilityValues:
     desired_retention_interval_seconds: float | None = None
     desired_retention: float | None = None
     forgetting_curve_graph: CardInfoForgettingCurveGraph | None = None
+    # The card's reviews changed after the runtime was loaded: no value is
+    # calculated, because the loaded state describes another history.
+    out_of_date: bool = False
 
 
 @dataclass(frozen=True)
@@ -74,6 +82,16 @@ def rwkv_card_info_retrievability(
         include_forgetting_curve = include_intervals = include_forgetting_curve_graph = False
     if runtime is None and not bool(getattr(manager, "runtime_loaded", False)):
         return None
+    out_of_date_for_card = getattr(runtime, "out_of_date_for_card", None)
+    if callable(out_of_date_for_card) and out_of_date_for_card(
+        int(card_id), newest_processable_review_id_for_card(col, int(card_id))
+    ):
+        # A Browser load is never updated by later reviews. Every generation
+        # would answer from the state of before the change: v1 with the new
+        # elapsed time, v2o and v5o with the old one (v2o goal D32).
+        return CardInfoRetrievabilityValues(
+            immediate=None, forgetting_curve=None, out_of_date=True
+        )
     next_day_at = int(col.sched.day_cutoff)
     day_offset_origin = _day_offset_origin_from_loaded_review_data(
         manager,
@@ -173,6 +191,11 @@ def prediction_row_for_card_from_collection(
         next_day_at=next_day_at,
         day_offset_origin=day_offset_origin,
     )
+    if model_generation_uses_v2o(model_generation):
+        # The lease's manager answers NaN (a dash) for a card v2o cannot predict.
+        if last_review is None:
+            return None
+        return v2o_query_row(card.card_id, timestamp_ms_from_seconds(target_timestamp_seconds))
     if model_generation_uses_v5o(model_generation):
         if last_review is None:
             return None
@@ -182,7 +205,8 @@ def prediction_row_for_card_from_collection(
         ).prediction_row_for_card(
             card,
             last_review,
-            target_timestamp_ms=int(target_timestamp_seconds * 1_000),
+            # F2: exact milliseconds, never a float multiply (AGENTS clock rule).
+            target_timestamp_ms=timestamp_ms_from_seconds(target_timestamp_seconds),
             next_day_at=next_day_at,
             day_offset_origin=day_offset_origin,
         )
@@ -217,6 +241,13 @@ def _day_offset_origin_from_loaded_review_data(
         return int(value)
     except (TypeError, ValueError):
         return None
+
+
+# Shown in place of a value when the card's reviews changed after the load.
+CARD_INFO_OUT_OF_DATE_TEXT = (
+    "Out of date: this card's reviews changed after loading. "
+    "Load again from the Browser's RWKV menu."
+)
 
 
 def format_retrievability_percent(value: float | None) -> str:
@@ -333,6 +364,41 @@ def _last_review_info_from_collection(
         interval=int(row[1]),
         lapse_count=0,
     )
+
+
+def newest_processable_review_id_for_card(col, card_id: int) -> int | None:
+    """The card's newest review that RWKV processes, as the collection has it now."""
+
+    value = col.db.scalar(
+        f"""
+        SELECT MAX(id)
+        FROM revlog
+        WHERE cid = ?
+          AND {rwkv_processable_revlog_where_sql("revlog")}
+        """,
+        int(card_id),
+    )
+    return None if value is None else int(value)
+
+
+def newest_processable_review_ids_by_card(col) -> dict[int, int]:
+    """Every reviewed card's newest review that RWKV processes: one read of the log.
+
+    Taken when a Browser load is made, with the same rule as
+    ``newest_processable_review_id_for_card``, so the two can be compared.
+    """
+
+    return {
+        int(card_id): int(review_id)
+        for card_id, review_id in col.db.all(
+            f"""
+            SELECT cid, MAX(id)
+            FROM revlog
+            WHERE {rwkv_processable_revlog_where_sql("revlog")}
+            GROUP BY cid
+            """
+        )
+    }
 
 
 def _predict_immediate(manager, row: dict[str, Any]) -> float | None:

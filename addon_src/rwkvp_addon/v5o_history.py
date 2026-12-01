@@ -1,4 +1,4 @@
-"""Prepare V5o-a Anki history while keeping source provenance explicit."""
+"""Prepare v5o-a Anki history while keeping source provenance explicit."""
 
 from __future__ import annotations
 
@@ -46,7 +46,7 @@ def build_v5o_review_data(
     """
 
     if base is not None and base.history_generation != "v5o":
-        raise ValueError("V5o history cannot extend a different generation's prepared rows")
+        raise ValueError("v5o history cannot extend a different generation's prepared rows")
     policy = (
         base.filtered_review_normalization_policy
         if base is not None
@@ -64,7 +64,7 @@ def build_v5o_review_data(
     if base is not None and context is None:
         context = base.row_build_context
         if context is None:
-            raise ValueError("Incremental V5o history requires its source row context")
+            raise ValueError("Incremental v5o history requires its source row context")
     if context is not None and context.filtered_review_normalization_policy != policy:
         raise ValueError("Review-row context uses a different Filtered-review policy.")
     updated_context = ReviewRowBuildContext(

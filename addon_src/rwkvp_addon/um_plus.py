@@ -49,7 +49,7 @@ class UmPlusSummary:
 
 
 def summarize_um_plus_rows(
-    rows: Iterable[dict[str, Any]], *, include_sameday: bool = False,
+    rows: Iterable[dict[str, Any]], *, include_sameday: bool = False, include_interday: bool = True,
 ) -> UmPlusSummary:
     """41 fixed 5-pp buckets; scores include every paired review, even hidden bins."""
     size = 2 * BINS_PER_UNIT + 1
@@ -58,7 +58,9 @@ def summarize_um_plus_rows(
     rwkv_errors = [0.0] * size
     fsrs_errors = [0.0] * size
     unpaired = 0
-    for rwkv, fsrs in paired_calibration_reviews(rows, include_sameday=include_sameday):
+    for rwkv, fsrs in paired_calibration_reviews(
+        rows, include_sameday=include_sameday, include_interday=include_interday,
+    ):
         if rwkv is None or fsrs is None:
             unpaired += 1
             continue

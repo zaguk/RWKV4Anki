@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, NamedTuple
 
 from .checkpoint_progress import update_checkpoint_review_history
@@ -11,7 +11,7 @@ from .compact_review_data import (
     concatenate_revlog_rows,
     set_first_raw_day_offset,
 )
-from .model_generation import model_generation_uses_v5o
+from .model_generation import model_generation_uses_v2o, model_generation_uses_v5o
 from .prediction_cache import PredictionTailSnapshot
 from .profile_store import ProfileStore
 from .review_rows import (
@@ -146,6 +146,16 @@ def load_review_data_directly(
     cards = _cards_from_db(col)
     decks = _decks_from_collection(col)
     cards = _cards_with_preset_ids(cards, decks)
+    if model_generation_uses_v2o(model_generation):
+        from .v2o_history import build_v2o_review_data
+
+        # Same deleted-card filter as v1 (v2o goal D22).
+        return build_v2o_review_data(
+            _revlogs_from_db(col, exclude_deleted_card_revlogs=exclude_deleted_card_revlogs),
+            cards, decks, next_day_at,
+            exclude_deleted_card_revlogs=exclude_deleted_card_revlogs,
+            input_is_chronological=True,
+        )
     revlog_entries = _revlogs_from_db(
         col,
         exclude_deleted_card_revlogs=exclude_deleted_card_revlogs,
@@ -190,6 +200,19 @@ def load_incremental_review_data_directly(
     cards = _cards_from_db(col)
     decks = _decks_from_collection(col)
     cards = _cards_with_preset_ids(cards, decks)
+    if base.history_generation == "v2o":
+        from .v2o_history import build_v2o_review_data
+
+        return build_v2o_review_data(
+            _revlogs_from_db(
+                col, after_review_id=since_revlog_id,
+                exclude_deleted_card_revlogs=exclude_deleted_card_revlogs,
+            ),
+            cards, decks, next_day_at, base=base,
+            context=_v2o_incremental_context_from_base(base, next_day_at=next_day_at),
+            exclude_deleted_card_revlogs=exclude_deleted_card_revlogs,
+            input_is_chronological=True,
+        )
     tail_revlog_entries = _revlogs_from_db(
         col,
         after_review_id=since_revlog_id,
@@ -305,6 +328,21 @@ def load_incremental_review_data_for_card_directly(
             filtered_review_normalization_policy=(base.filtered_review_normalization_policy),
             filtered_review_phase_by_card={},
         )
+    if base.history_generation == "v2o":
+        from .v2o_history import build_v2o_review_data
+
+        review_data = build_v2o_review_data(
+            tail_revlog_entries, cards, decks, next_day_at,
+            base=base, context=resolved_context,
+            exclude_deleted_card_revlogs=exclude_deleted_card_revlogs,
+            input_is_chronological=True,
+        )
+        return IncrementalCardReviewDataLoad(
+            review_data=review_data,
+            review_rows=review_data.rows[len(base.rows):],
+            revlog_rows=review_data.revlogs[len(base.revlogs):],
+            context=review_data.row_build_context,
+        )
     if base.history_generation == "v5o":
         from .v5o_history import build_v5o_review_data
 
@@ -391,8 +429,9 @@ def load_review_data_for_checkpoint(
     generation = manager_generation if model_generation is None else model_generation
     history_kwargs = _generation_history_kwargs(generation)
     # Disposable setup/speed builders may use a generation different from the
-    # saved checkpoint. A V5 history can never borrow a V1 prepared prefix.
-    if bool(history_kwargs) != bool(_generation_history_kwargs(manager_generation)):
+    # saved checkpoint. Each generation prepares its own rows: v1, v2o and v5o
+    # histories never borrow one another's cache or prepared prefix.
+    if history_kwargs != _generation_history_kwargs(manager_generation):
         force_export = True
         allow_persisted_tail_context = False
     exclude_deleted_card_revlogs = bool(getattr(manager, "exclude_deleted_card_revlogs", True))
@@ -475,8 +514,8 @@ def load_review_data_for_checkpoint(
                         collection_revision,
                     ),
                 )
-        # The old persisted context describes V1 learning-sequence trimming and
-        # omits V5 provenance/catalog identity. Full V5 loads remain authoritative.
+        # The old persisted context describes v1 learning-sequence trimming and
+        # omits v5o provenance/catalog identity. Full v5o loads remain authoritative.
         if allow_persisted_tail_context and collection_revision is not None and not history_kwargs:
             persisted = _load_review_data_from_persisted_tail_context(
                 col,
@@ -541,6 +580,8 @@ def load_review_data_from_collection(
 
 
 def _generation_history_kwargs(generation: object) -> dict[str, str]:
+    if model_generation_uses_v2o(generation):
+        return {"model_generation": "v2o"}
     return {"model_generation": "v5o"} if model_generation_uses_v5o(generation) else {}
 
 
@@ -729,6 +770,32 @@ def _incremental_context_from_base(
     )
 
 
+def _v2o_incremental_context_from_base(
+    base: ReviewData,
+    *,
+    next_day_at: int,
+) -> ReviewRowBuildContext:
+    """Continue a v2o history from the context its builder kept.
+
+    v2o's rows include cram rows, which the builder records without advancing a
+    card's review metadata. Deriving the context from the rows again would count
+    them (and scan the whole history), so the kept context is rebased instead.
+    """
+
+    kept = base.row_build_context
+    if kept is None:
+        return _incremental_context_from_base(base, next_day_at=next_day_at)
+    return replace(
+        kept,
+        day_offset_origin=rebased_day_offset_origin(
+            base.rows,
+            current_origin=kept.day_offset_origin,
+            next_day_at=next_day_at,
+            previous_next_day_at=base.next_day_at,
+        ),
+    )
+
+
 def _policy_for_store_or_disabled(store: object) -> FilteredReviewNormalizationPolicy:
     if not isinstance(store, ProfileStore):
         return FilteredReviewNormalizationPolicy.disabled()
@@ -842,18 +909,27 @@ def open_checkpoint_runtime_from_load(
     force_save: bool = False,
     wait_for_save: bool = False,
     gpu_prediction_math: str | None = None,
+    predictions_only: bool = False,
 ) -> tuple[CheckpointReadiness, object]:
+    """Open a scoped lease on the loaded history.
+
+    ``predictions_only`` is for operations that only predict after opening
+    (scans, Card Info): see ``RWKVCheckpointManager.open_scoped_runtime``.
+    """
+
     _prime_review_data_from_load(manager, review_load)
-    math_kwargs = (
+    optional_kwargs: dict[str, object] = (
         {} if gpu_prediction_math is None else {"gpu_prediction_math": gpu_prediction_math}
     )
+    if predictions_only:
+        optional_kwargs["predictions_only"] = True
     lease, result = manager.open_scoped_runtime(
         review_load.review_data.rows,
         scope_cards,
         progress,
         force_save=force_save,
         check_consistency=not review_load.incremental,
-        **math_kwargs,
+        **optional_kwargs,
     )
     try:
         _remember_review_data_context_from_load(manager, review_load)

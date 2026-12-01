@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import threading
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -21,8 +22,18 @@ class BrowserCardInfoRuntime:
         lease: object,
         *,
         visible_card_ids: set[int] | frozenset[int] | None,
+        newest_review_id_by_card: Mapping[int, int] | None = None,
     ) -> None:
         self._lease = lease
+        # Each card's newest review when the state was loaded. Nothing updates
+        # the load afterwards, so a card whose newest review differs from it has
+        # state that no longer matches its history (v2o goal D32). ``None``: not
+        # recorded, nothing is reported as out of date.
+        self._newest_review_id_by_card = (
+            None
+            if newest_review_id_by_card is None
+            else {int(card): int(review) for card, review in newest_review_id_by_card.items()}
+        )
         self._visible_card_ids = (
             None
             if visible_card_ids is None
@@ -39,6 +50,19 @@ class BrowserCardInfoRuntime:
             return False
         contains_card = getattr(self._lease, "contains_card", None)
         return bool(callable(contains_card) and contains_card(card_id))
+
+    def out_of_date_for_card(self, card_id: int, newest_review_id: int | None) -> bool:
+        """Whether the card's reviews changed after this state was loaded.
+
+        ``newest_review_id`` is the card's newest review in the collection now.
+        A later review, and an undone or removed one, both make the loaded
+        state describe another history than the card has.
+        """
+
+        if self._newest_review_id_by_card is None:
+            return False
+        current = None if newest_review_id is None else int(newest_review_id)
+        return self._newest_review_id_by_card.get(int(card_id)) != current
 
     def close(self) -> None:
         close = getattr(self._lease, "close", None)

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
-from typing import Any
+from typing import Any, NamedTuple
 
 from .analysis_workflow import AnalysisSubmissionDecision, AnalysisWorkflowState
 from .calibration import (
@@ -27,11 +27,31 @@ from .web_dialog_controller import BaseWebDialogController, CloseReason
 REVIEW_INTERVAL_OPERATORS = ("<", "<=", "=", ">=", ">")
 
 CALCULATE_ACTION = "calculate"
+SET_INTERDAY_ACTION = "set-interday"
 SET_SAME_DAY_ACTION = "set-same-day"
 SET_FSRS_ACTION = "set-fsrs"
 SET_SMALL_BUCKETS_ACTION = "set-small-buckets"
 SET_COMPARISON_ACTION = "set-comparison"
 TOGGLE_REVIEW_SOURCE_ACTION = "toggle-review-source"
+
+_CHANGE_FOCUS_FIELDS = {
+    SET_INTERDAY_ACTION: "include_interday",
+    SET_SAME_DAY_ACTION: "include_sameday",
+    SET_FSRS_ACTION: "include_fsrs",
+    SET_SMALL_BUCKETS_ACTION: "show_small_buckets",
+    SET_COMPARISON_ACTION: "comparison_generation",
+}
+
+
+class _CalibrationFormValues(NamedTuple):
+    initial_search: str
+    include_interday: bool
+    include_sameday: bool
+    filter_search: str
+    operator: str
+    value_text: str
+    chart_option: bool
+    comparison_generation: str | None
 
 
 class CalibrationController(BaseWebDialogController):
@@ -40,10 +60,8 @@ class CalibrationController(BaseWebDialogController):
     actions = frozenset(
         {
             CALCULATE_ACTION,
-            SET_SAME_DAY_ACTION,
-            SET_FSRS_ACTION,
-            SET_COMPARISON_ACTION,
             TOGGLE_REVIEW_SOURCE_ACTION,
+            *(_CHANGE_FOCUS_FIELDS.keys() - {SET_SMALL_BUCKETS_ACTION}),
         }
     )
 
@@ -85,6 +103,7 @@ class CalibrationController(BaseWebDialogController):
         self.initial_search = str(initial_search)
         self.fallback_search = str(fallback_search)
         self.filter_search = ""
+        self.include_interday = True
         self.include_sameday = False
         self.include_fsrs = self.um_plus
         self.show_small_buckets = False
@@ -103,6 +122,7 @@ class CalibrationController(BaseWebDialogController):
             else summarize_calibration_rows(
                 (),
                 bin_count=self.bin_count,
+                include_interday=self.include_interday,
                 include_sameday=self.include_sameday,
             )
         )
@@ -196,6 +216,7 @@ class CalibrationController(BaseWebDialogController):
             mode=self.mode,
             initial_search=self.initial_search,
             filter_search=self.filter_search,
+            include_interday=self.include_interday,
             include_sameday=self.include_sameday,
             include_fsrs=self.include_fsrs,
             fsrs_summary=self.fsrs_summary,
@@ -221,13 +242,35 @@ class CalibrationController(BaseWebDialogController):
     def handle_command(self, command: WebDialogCommand) -> dict[str, bool]:
         if command.action not in self.actions:
             raise BridgePayloadError(f"Unhandled graph action: {command.action}")
+        if command.action == TOGGLE_REVIEW_SOURCE_ACTION:
+            expanded = self.analysis_state.set_source_expanded(_expanded_value(command.payload))
+            return {"expanded": expanded}
+
+        values = self._submission_values(command.payload)
+        comparison_changed = self.comparison_generation != values.comparison_generation
+        review_types_changed = (
+            self.include_interday != values.include_interday
+            or self.include_sameday != values.include_sameday
+        )
+        summary_changed = (
+            comparison_changed
+            or review_types_changed
+            or (not self.um_plus and self.include_fsrs != values.chart_option)
+        )
+        self._set_form_values(values)
+        effective_search = self.initial_search.strip() or self.fallback_search
+        if not (self.include_interday or self.include_sameday):
+            self.analysis_state.record_source(effective_search)
+            self.analysis_state.set_error(
+                "Select Interday, Same-day, or both to calculate statistics.",
+                focus_target=_CHANGE_FOCUS_FIELDS.get(command.action, "include_interday"),
+            )
+            self._request_rerender()
+            return {"updated": False}
+
         if command.action == CALCULATE_ACTION:
-            values = self._submission_values(command.payload)
-            comparison_changed = self.comparison_generation != values[6]
-            self._set_form_values(values)
-            if comparison_changed:
+            if comparison_changed or review_types_changed:
                 self._refresh_summary()
-            effective_search = self.initial_search.strip() or self.fallback_search
             decision = self.analysis_state.decide(effective_search)
             self.analysis_state.clear_error()
             if decision is AnalysisSubmissionDecision.CALCULATE_THEN_FILTER or (
@@ -241,42 +284,12 @@ class CalibrationController(BaseWebDialogController):
             self._request_rerender()
             return {"updated": updated}
 
-        if command.action in (
-            SET_SAME_DAY_ACTION,
-            SET_FSRS_ACTION,
-            SET_SMALL_BUCKETS_ACTION,
-            SET_COMPARISON_ACTION,
-        ):
-            values = self._submission_values(command.payload)
-            summary_changed = (
-                self.include_sameday != values[1]
-                or (not self.um_plus and self.include_fsrs != values[5])
-                or self.comparison_generation != values[6]
-            )
-            self._set_form_values(values)
-            effective_search = self.initial_search.strip() or self.fallback_search
-            self.analysis_state.record_source(effective_search)
-            self.analysis_state.clear_error(
-                focus_target=(
-                    "comparison_generation"
-                    if command.action == SET_COMPARISON_ACTION
-                    else "show_small_buckets"
-                    if command.action == SET_SMALL_BUCKETS_ACTION
-                    else "include_fsrs"
-                    if command.action == SET_FSRS_ACTION
-                    else "include_sameday"
-                )
-            )
-            if summary_changed:
-                self._refresh_summary()
-            self._request_rerender()
-            return {"updated": True}
-
-        if command.action == TOGGLE_REVIEW_SOURCE_ACTION:
-            expanded = self.analysis_state.set_source_expanded(_expanded_value(command.payload))
-            return {"expanded": expanded}
-
-        raise BridgePayloadError(f"Unhandled Calibration action: {command.action}")
+        self.analysis_state.record_source(effective_search)
+        self.analysis_state.clear_error(focus_target=_CHANGE_FOCUS_FIELDS[command.action])
+        if summary_changed:
+            self._refresh_summary()
+        self._request_rerender()
+        return {"updated": True}
 
     def is_action_enabled(self, action: str) -> bool:
         return action in self.actions and not self.running
@@ -313,15 +326,16 @@ class CalibrationController(BaseWebDialogController):
         self._apply_filters(replace_on_error=True)
         self._request_rerender()
 
-    def _submission_values(self, payload):
+    def _submission_values(self, payload: Mapping[str, Any]) -> _CalibrationFormValues:
         values = _submission_form_values(payload, um_plus=self.um_plus)
-        if values[6] is not None and values[6] not in self.compatible_generations:
+        if values.comparison_generation not in (None, *self.compatible_generations):
             raise BridgePayloadError("This comparison generation cannot use the active settings.")
         return values
 
-    def _set_form_values(self, values: tuple[str, bool, str, str, str, bool, str | None]) -> None:
+    def _set_form_values(self, values: _CalibrationFormValues) -> None:
         (
             initial_search,
+            include_interday,
             include_sameday,
             filter_search,
             operator,
@@ -330,6 +344,7 @@ class CalibrationController(BaseWebDialogController):
             comparison_generation,
         ) = values
         self.initial_search = initial_search
+        self.include_interday = include_interday
         self.include_sameday = include_sameday
         if self.um_plus:
             self.show_small_buckets = chart_option
@@ -388,6 +403,7 @@ class CalibrationController(BaseWebDialogController):
         if self.um_plus:
             self._summary = summarize_um_plus_rows(
                 self.displayed_rows if self.comparison_loaded else (),
+                include_interday=self.include_interday,
                 include_sameday=self.include_sameday,
             )
             return
@@ -395,6 +411,7 @@ class CalibrationController(BaseWebDialogController):
             comparison = summarize_calibration_comparison(
                 self.displayed_rows,
                 bin_count=self.bin_count,
+                include_interday=self.include_interday,
                 include_sameday=self.include_sameday,
             )
             self._summary, self.fsrs_summary, self.unpaired_count = comparison
@@ -402,6 +419,7 @@ class CalibrationController(BaseWebDialogController):
         self._summary = summarize_calibration_rows(
             self.displayed_rows,
             bin_count=self.bin_count,
+            include_interday=self.include_interday,
             include_sameday=self.include_sameday,
         )
 
@@ -446,12 +464,13 @@ def _submission_form_values(
     payload: Mapping[str, Any],
     *,
     um_plus: bool = False,
-) -> tuple[str, bool, str, str, str, bool, str | None]:
+) -> _CalibrationFormValues:
     chart_option_key = "show_small_buckets" if um_plus else "include_fsrs"
     _require_payload_keys(
         payload,
         expected={
             "initial_search",
+            "include_interday",
             "include_sameday",
             chart_option_key,
             "filter_search",
@@ -462,12 +481,15 @@ def _submission_form_values(
         label="Calibration submission",
     )
     initial_search = payload["initial_search"]
+    include_interday = payload["include_interday"]
     include_sameday = payload["include_sameday"]
     chart_option = payload[chart_option_key]
     if not isinstance(initial_search, str) or not isinstance(include_sameday, bool):
         raise BridgePayloadError(
             "Calibration search must be text and same-day selection must be true or false."
         )
+    if not isinstance(include_interday, bool):
+        raise BridgePayloadError("Interday selection must be true or false.")
     if not isinstance(chart_option, bool):
         label = "Small-bucket" if um_plus else "FSRS"
         raise BridgePayloadError(f"Graph {label} selection must be true or false.")
@@ -484,8 +506,9 @@ def _submission_form_values(
     comparison = payload.get("comparison_generation", "")
     if not isinstance(comparison, str):
         raise BridgePayloadError("Comparison generation must be text.")
-    return (
+    return _CalibrationFormValues(
         initial_search,
+        include_interday,
         include_sameday,
         filter_search,
         operator,

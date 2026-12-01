@@ -29,6 +29,12 @@ class DependencyError(RuntimeError):
 
 
 _gpu_available_cache: dict[str, bool] = {}
+# The add-on's minimum native API: v2o (raw-collection model) needs API 81.
+REQUIRED_NATIVE_API_VERSION = 81
+V2O_REQUIRED_NATIVE_API_VERSION = 81
+# RWKV-SRS 0.1.2 is the first release with v2o. API 81 development builds before
+# it lack the history checks that take the collection's cards and decks.
+V2O_REQUIRED_RWKV_SRS_RELEASE = "0.1.2"
 
 
 def require_rwkv_srs(*, backend: str | None = None):
@@ -40,9 +46,10 @@ def require_rwkv_srs(*, backend: str | None = None):
             if selected_backend == "rust":
                 from rwkv_srs._native import native_api_version
 
-                if native_api_version() < 80:
+                if native_api_version() < REQUIRED_NATIVE_API_VERSION:
                     raise DependencyError(
-                        "RWKV4Anki requires a matching RWKV-SRS native API 80+ bundle "
+                        "RWKV4Anki requires a matching RWKV-SRS native API "
+                        f"{REQUIRED_NATIVE_API_VERSION}+ bundle "
                         "for checkpoint loading and saving. Reinstall the current add-on bundle "
                         "and restart Anki."
                     )
@@ -91,8 +98,37 @@ def require_rwkv_review_batch(*, backend: str | None = None):
         return ReviewBatch
 
 
+def require_rwkv_v2o_review_batch(*, backend: str | None = None):
+    """Load v2o's raw-collection transport from a matching RWKV-SRS 0.1.2+ payload.
+
+    ``checkpoint_history_mismatch`` arrived with the v2o history checks that take
+    the collection's cards and decks (RWKV-SRS 0.1.2). An API 81 build without it
+    refuses those arguments, and every v2o checkpoint would then count as
+    inconsistent, before and after a rebuild.
+    """
+
+    with rwkv_backend_scope(backend) as selected_backend:
+        ensure_vendor_paths()
+        _prepare_native_backend(selected_backend)
+        try:
+            from rwkv_srs import V2oReviewBatch
+            from rwkv_srs._native import native_api_version
+
+            if native_api_version() < V2O_REQUIRED_NATIVE_API_VERSION:
+                raise RuntimeError(
+                    f"v2o requires RWKV-SRS native API {V2O_REQUIRED_NATIVE_API_VERSION} or newer"
+                )
+            from rwkv_srs import checkpoint_history_mismatch  # noqa: F401
+        except Exception as exc:  # pragma: no cover - depends on bundled native assets
+            raise DependencyError(
+                f"v2o requires a matching RWKV-SRS {V2O_REQUIRED_RWKV_SRS_RELEASE}+ "
+                f"(API {V2O_REQUIRED_NATIVE_API_VERSION}+) bundle."
+            ) from exc
+        return V2oReviewBatch
+
+
 def require_rwkv_v5o_review_batch(*, backend: str | None = None):
-    """Load the distinct V5 transport from a matching API 76+ native payload."""
+    """Load the distinct v5o transport from a matching API 76+ native payload."""
 
     with rwkv_backend_scope(backend) as selected_backend:
         ensure_vendor_paths()
@@ -102,9 +138,9 @@ def require_rwkv_v5o_review_batch(*, backend: str | None = None):
             from rwkv_srs._native import native_api_version
 
             if native_api_version() < 76:
-                raise RuntimeError("V5 requires RWKV-SRS native API 76 or newer")
+                raise RuntimeError("v5o requires RWKV-SRS native API 76 or newer")
         except Exception as exc:  # pragma: no cover - depends on bundled native assets
-            raise DependencyError("V5 requires a matching RWKV-SRS API 76+ bundle.") from exc
+            raise DependencyError("v5o requires a matching RWKV-SRS API 76+ bundle.") from exc
         return V5oReviewBatch
 
 

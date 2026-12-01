@@ -46,7 +46,12 @@ from ..config_options import (
     restart_required_option_labels,
 )
 from ..initial_setup import mark_initial_setup_seen_for_mw
-from ..model_generation import MODEL_GENERATIONS, model_generation_supports_curves
+from ..model_generation import (
+    MODEL_GENERATIONS,
+    generations_offered_for_comparison,
+    model_generation_supports_curves,
+    model_generation_supports_filtered_review_normalization,
+)
 from ..profile_store import ProfileStore
 from ..review_type_normalization import (
     FilteredReviewNormalizationPolicy,
@@ -513,10 +518,20 @@ class RWKVConfigDialog(QDialog):
             from ..addon_config import retain_multiple_model_generations
             from .state_comparison_dialog import show_generations_comparison
 
+            # A deprecated generation is compared only for someone who uses it
+            # or has it selected here (v2o goal D32), as in Guided Setup.
+            selected_generation = configured_model_generation(self._draft)
+            compared = generations_offered_for_comparison(
+                self._model_choices_by_generation,
+                in_use=(configured_model_generation(self._config), selected_generation),
+            )
             show_generations_comparison(
                 parent=self, button=button,
-                model_ids_by_generation=self._model_choices_by_generation,
-                current_model_generation=configured_model_generation(self._draft),
+                model_ids_by_generation={
+                    generation: self._model_choices_by_generation[generation]
+                    for generation in compared
+                },
+                current_model_generation=selected_generation,
                 include_deleted_reviews=include_deleted,
                 retain_generations=retain_multiple_model_generations(self._draft),
                 state_precision=state_precision(self._draft),
@@ -562,6 +577,13 @@ class RWKVConfigDialog(QDialog):
             updated,
             fallback=persisted_policy,
         )
+        if not model_generation_supports_filtered_review_normalization(
+            configured_model_generation(updated)
+        ):
+            # The setting does not apply to this generation (it is shown
+            # disabled). Saving other settings must leave the profile's policy,
+            # which v1 and v5o checkpoints are bound to, exactly as it was.
+            updated_policy = persisted_policy
         if _model_change_is_blocked(self._mw, persisted, updated):
             show_web_warning(
                 "Stop the active RWKV operation or Live Session before changing "

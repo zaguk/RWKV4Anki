@@ -1,6 +1,6 @@
-"""Packed V5 provenance beside the shared scheduler/evaluation row storage.
+"""Packed v5o provenance beside the shared scheduler/evaluation row storage.
 
-The shared buffer is *not* a V5 native batch. V5 transport always uses its own
+The shared buffer is *not* a v5o native batch. v5o transport always uses its own
 answer columns, retaining exact clocks, source ordinals and first-review flags.
 """
 
@@ -36,7 +36,7 @@ class PackedV5oReviewRows(Sequence[Mapping[str, Any]]):
 
     def __init__(self, rows: PackedProcessReviewRows, sources: memoryview) -> None:
         if len(sources) != len(rows) * V5O_SOURCE_RECORD.size:
-            raise ValueError("V5 provenance and process history lengths differ")
+            raise ValueError("v5o provenance and process history lengths differ")
         self._rows = rows.seal()
         self._sources = (sources.toreadonly(),)
 
@@ -64,12 +64,12 @@ class PackedV5oReviewRows(Sequence[Mapping[str, Any]]):
 
     def iter_native_review_buffers(self) -> Iterator[memoryview]:
         # The evaluation cache hashes the shared compatibility schema, exactly
-        # as it does for ordinary mappings. This is not V5 native transport.
+        # as it does for ordinary mappings. This is not v5o native transport.
         return self._rows.iter_native_review_buffers()
 
     def to_native_review_batch(self, batch_type: Any) -> Any:
-        # Explicit V1 consumers may use the compatibility projection, as they
-        # could with the former dictionaries. V5 runtime dispatch never takes
+        # Explicit v1 consumers may use the compatibility projection, as they
+        # could with the former dictionaries. v5o runtime dispatch never takes
         # this path: it constructs V5oReviewBatch from exact answer columns.
         return self._rows.to_native_review_batch(batch_type)
 

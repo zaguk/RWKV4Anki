@@ -4,15 +4,19 @@ import time
 from collections.abc import Callable, Sequence
 from typing import Any
 
+from .model_generation import model_generation_uses_raw_collection
 from .runtime_inputs import RuntimeInputContext
 from .rwkv_performance_modes import PROCESS_MANY_MODES
 from .rwkv_processing import (
     PROCESS_MANY_CHUNK_SIZE,
     PROCESS_MANY_THREADS,
     new_rwkvp_runtime,
+    runtime_gpu_preflight,
     runtime_process_many_input,
 )
 from .rwkv_runtime_resources import release_runtime_resources
+from .v2o_inputs import V2oInputContext
+from .v2o_runtime import rebuild_v2o_collection
 
 
 def benchmark_process_many_rows(
@@ -53,6 +57,12 @@ def benchmark_process_many_rows(
         runtime_kwargs["model_generation"] = str(model_generation)
     runtime = runtime_factory(**runtime_kwargs)
     try:
+        if model_generation_uses_raw_collection(
+            getattr(runtime, "model_version", None) or model_generation
+        ):
+            return _benchmark_v2o_rebuild(
+                runtime, rows, normalized_mode, input_context, clock,
+            )
         warm_gpu_for_call = bool(warm_gpu_before_timing and normalized_mode == "gpu")
         if warm_gpu_for_call:
             _require_process_gpu(runtime)
@@ -90,6 +100,30 @@ def benchmark_process_many_rows(
         return elapsed
     finally:
         release_runtime(runtime)
+
+
+def _benchmark_v2o_rebuild(runtime, rows, mode, input_context, clock) -> float:
+    """Time v2o's production build: a whole-snapshot replay (v2o goal D18).
+
+    v2o has no curves, so ``return_curves`` does not apply.
+    """
+
+    if not isinstance(input_context, V2oInputContext):
+        raise ValueError("v2o state-building timing requires its raw-collection input context.")
+    gpu = mode == "gpu"
+    if gpu and not runtime_gpu_preflight(runtime, "process"):
+        raise RuntimeError("GPU state building is unavailable on this machine.")
+    started = clock()
+    rebuild_v2o_collection(
+        runtime, rows, input_context, mode="gpu" if gpu else None,
+        num_threads=PROCESS_MANY_THREADS,
+    )
+    if gpu:
+        runtime.release_gpu()
+    elapsed = float(clock()) - float(started)
+    if elapsed < 0:
+        raise RuntimeError("The process-many speed-test clock moved backwards.")
+    return elapsed
 
 
 def _require_process_gpu(runtime: Any) -> None:

@@ -1,36 +1,36 @@
 {
   "release_manifest": {
     "asset": "RELEASE_PROVENANCE.json",
-    "sha256": "79620c69cdc6bf539df64014e01ffc4fa263a288e9e1b91998c4f72aae5ad6da"
+    "sha256": "d467c9a30914436e37526d7cafd46059bf5e636c0fa910fe8b067c37d3848a10"
   },
-  "release_tag": "v0.1.1",
+  "release_tag": "v0.1.2",
   "repository": "zaguk/rwkv-srs",
   "schema_version": 1,
   "status": "ready",
   "targets": {
     "linux-aarch64": {
-      "asset": "rwkv_srs-0.1.1-cp39-abi3-manylinux_2_38_aarch64.whl",
-      "sha256": "19f6aa995022d38dd3b783fc1bf82db45542e4a7ca4416ccb6cb1bd3231f33cb"
+      "asset": "rwkv_srs-0.1.2-cp39-abi3-manylinux_2_38_aarch64.whl",
+      "sha256": "82b553d292d1df5d398372d8a7bbd99b7e583fc2077218691135738b25988bfd"
     },
     "linux-x86_64": {
-      "asset": "rwkv_srs-0.1.1-cp39-abi3-manylinux_2_38_x86_64.whl",
-      "sha256": "85abb8baeb4c79af98f5b4a6bfd27d5144934e6a52e55772b40725f3e8b3005b"
+      "asset": "rwkv_srs-0.1.2-cp39-abi3-manylinux_2_38_x86_64.whl",
+      "sha256": "0a8a51d30bcc7c25163d9abf7316cfc5e27966661d3405de848db8f38aa51e39"
     },
     "macos-aarch64": {
-      "asset": "rwkv_srs-0.1.1-cp39-abi3-macosx_11_0_arm64.whl",
-      "sha256": "585e0a97b5cd00b3345dcf5fe0a8798d2a5314995a1cf4086b81727edc4890e3"
+      "asset": "rwkv_srs-0.1.2-cp39-abi3-macosx_11_0_arm64.whl",
+      "sha256": "d47ec41c207fba7588c4df6c4ac6df3082497493d9b547d860bbafb84a7f9845"
     },
     "macos-x86_64": {
-      "asset": "rwkv_srs-0.1.1-cp39-abi3-macosx_10_12_x86_64.whl",
-      "sha256": "bc78d600978b36122b2d5d4628429adc29d5383a2af9f04261ad1a43dd5230a9"
+      "asset": "rwkv_srs-0.1.2-cp39-abi3-macosx_10_12_x86_64.whl",
+      "sha256": "1d5c5fbe41c4dcf916201c22d27121a9e253e9be21a3d631077ae953aa0b312c"
     },
     "windows-aarch64": {
-      "asset": "rwkv_srs-0.1.1-cp39-abi3-win_arm64.whl",
-      "sha256": "3d02c63bf747901615c7c0b115b3e76c4e7dc0cfb28db6bb69524821501bdf20"
+      "asset": "rwkv_srs-0.1.2-cp39-abi3-win_arm64.whl",
+      "sha256": "0400e202c3c28cebd0f1ee41a98b9549f076b0ba26ba9c41208db24a0c7785d2"
     },
     "windows-x86_64": {
-      "asset": "rwkv_srs-0.1.1-cp39-abi3-win_amd64.whl",
-      "sha256": "57b6970658eb9a47385a8a0fad70596b1f47567084a1995109a1cd77af0f4baf"
+      "asset": "rwkv_srs-0.1.2-cp39-abi3-win_amd64.whl",
+      "sha256": "f3dc239dbd520316bcce398b572ea164efcb552490fd7f0ce9a4ec10283397d5"
     }
   }
 }

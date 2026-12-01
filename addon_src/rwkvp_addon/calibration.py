@@ -66,6 +66,7 @@ def calibration_reviews(
     *,
     card_ids: Iterable[int] | None = None,
     include_sameday: bool = False,
+    include_interday: bool = True,
 ) -> list[CalibrationReview]:
     allowed_cards = None if card_ids is None else {int(card_id) for card_id in card_ids}
     reviews: list[CalibrationReview] = []
@@ -78,7 +79,7 @@ def calibration_reviews(
         elapsed_days = _optional_float(row.get("elapsed_days", 0))
         if elapsed_days is None:
             continue
-        if not _include_elapsed_days(elapsed_days, include_sameday=include_sameday):
+        if not _include_elapsed_days(elapsed_days, include_sameday, include_interday):
             continue
         review = calibration_review_from_row(row)
         if review is not None:
@@ -216,6 +217,7 @@ def summarize_calibration_rows(
     *,
     card_ids: Iterable[int] | None = None,
     include_sameday: bool = False,
+    include_interday: bool = True,
     bin_count: int = 20,
 ) -> CalibrationSummary:
     total = 0
@@ -230,7 +232,7 @@ def summarize_calibration_rows(
         if elapsed_days is None:
             total += 1
             continue
-        if not _include_elapsed_days(elapsed_days, include_sameday=include_sameday):
+        if not _include_elapsed_days(elapsed_days, include_sameday, include_interday):
             continue
         total += 1
         review = calibration_review_from_row(row)
@@ -256,13 +258,19 @@ def calibration_bin_index(prediction: float, *, bin_count: int = 20) -> int:
 
 
 def summarize_calibration_comparison(
-    rows: Iterable[dict[str, Any]], *, include_sameday: bool = False, bin_count: int = 20,
+    rows: Iterable[dict[str, Any]],
+    *,
+    include_sameday: bool = False,
+    include_interday: bool = True,
+    bin_count: int = 20,
 ) -> tuple[CalibrationSummary, CalibrationSummary, int]:
     """Use the same answers for both models, binning by each model's prediction."""
     rwkv_reviews = []
     fsrs_reviews = []
     unpaired = 0
-    for rwkv, fsrs in paired_calibration_reviews(rows, include_sameday=include_sameday):
+    for rwkv, fsrs in paired_calibration_reviews(
+        rows, include_sameday=include_sameday, include_interday=include_interday,
+    ):
         if rwkv is None or fsrs is None:
             unpaired += 1
             continue
@@ -276,12 +284,12 @@ def summarize_calibration_comparison(
 
 
 def paired_calibration_reviews(
-    rows: Iterable[dict[str, Any]], *, include_sameday: bool = False,
+    rows: Iterable[dict[str, Any]], *, include_sameday: bool = False, include_interday: bool = True,
 ) -> Iterable[tuple[CalibrationReview | None, CalibrationReview | None]]:
     """Shared cohort for Calibration and UM+; absent predictions remain explicit."""
     for row in rows:
         elapsed = _optional_float(row.get("elapsed_days", 0))
-        if elapsed is None or not _include_elapsed_days(elapsed, include_sameday=include_sameday):
+        if elapsed is None or not _include_elapsed_days(elapsed, include_sameday, include_interday):
             continue
         yield (
             calibration_review_from_row(row),
@@ -316,9 +324,9 @@ def _is_missing_prediction(row: dict[str, Any]) -> bool:
     return row.get("prediction") is None
 
 
-def _include_elapsed_days(elapsed_days: float, *, include_sameday: bool) -> bool:
-    if elapsed_days < 0:
-        return False
+def _include_elapsed_days(
+    elapsed_days: float, include_sameday: bool, include_interday: bool,
+) -> bool:
     if elapsed_days == 0:
         return include_sameday
-    return True
+    return elapsed_days > 0 and include_interday

@@ -1503,6 +1503,10 @@ html.rwkv-history-scroll-restore-pending .rwkv-modal-shell.rwkv-history {
     margin-top: 10px;
 }
 
+.rwkv-study-limit-unit {
+    margin-top: 8px;
+}
+
 .rwkv-study-retention-table-wrap {
     min-width: 0;
     overflow-x: auto;
@@ -2231,6 +2235,13 @@ textarea.rwkv-field__control {
     opacity: .56;
 }
 
+/* A switch between two named states: off-state label, switch, on-state label. */
+.rwkv-switch-pair {
+    align-items: center;
+    display: flex;
+    gap: 9px;
+}
+
 .rwkv-table-input {
     min-width: 8em;
 }
@@ -2718,9 +2729,6 @@ button.rwkv-table-sort-button:focus-visible {
 }
 
 .rwkv-live-comparison-selector {
-    align-items: center;
-    display: flex;
-    gap: 9px;
     margin-bottom: 10px;
 }
 

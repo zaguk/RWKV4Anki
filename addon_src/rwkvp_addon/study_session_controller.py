@@ -8,7 +8,12 @@ from typing import Any
 from .adaptive_retention import AdaptiveRetentionSettings
 from .anki_api import DeckRetention
 from .filtered_deck import retentions_with_desired_values
-from .review_load_policy import validate_random_card_percent
+from .review_load_policy import (
+    LIMIT_UNIT_CARDS,
+    LIMIT_UNIT_REVIEWS,
+    LIMIT_UNITS,
+    validate_random_card_percent,
+)
 from .study_session_html import render_study_session_dialog_html
 from .web_dialog_bridge import BridgePayloadError, WebDialogCommand
 from .web_dialog_controller import BaseWebDialogController, CloseReason
@@ -19,6 +24,9 @@ RESTORE_DEFAULTS_ACTION = "restore-defaults"
 TOGGLE_RETENTION_EDITOR_ACTION = "toggle-retention-editor"
 
 ADAPTIVE_RETENTION_SETTINGS_KEY = "adaptive_retention"
+LIMIT_UNIT_SETTINGS_KEY = "limit_unit"
+# The form's Reviews/Cards switch; checked means the limits count cards.
+COUNT_CARDS_FIELD = "count_cards"
 
 
 @dataclass(frozen=True)
@@ -47,10 +55,22 @@ class StudySessionFormSpec:
     order_description: str = "Controls how selected cards are placed in the study queue."
     split_same_day_action: bool = False
     random_card_available: bool = False
+    # A Reviews/Cards switch under the limits. Off, the limits use the labels
+    # above; on, they count distinct cards and use these labels instead.
+    limit_unit_available: bool = False
+    limit_unit_description: str = ""
+    minimum_cards_label: str = ""
+    minimum_cards_description: str = ""
+    maximum_cards_label: str = ""
+    maximum_cards_description: str = ""
 
     def __post_init__(self) -> None:
         if self.maximum_value < 1:
             raise ValueError("maximum_value must be positive")
+        if self.limit_unit_available and not (
+            self.minimum_cards_label.strip() and self.maximum_cards_label.strip()
+        ):
+            raise ValueError("a card limit needs its own minimum and maximum labels")
         if not 0 <= self.minimum_default <= self.maximum_value:
             raise ValueError("minimum_default is outside the form range")
         if not 1 <= self.maximum_default <= self.maximum_value:
@@ -76,6 +96,7 @@ class StudySessionDraft:
     adaptive_s_multi: str = "0"
     adaptive_d_multi: str = "0"
     random_card_percent: str = "0"
+    limit_unit: str = LIMIT_UNIT_REVIEWS
 
 
 @dataclass(frozen=True)
@@ -88,6 +109,7 @@ class StudySessionRequest:
     extra_search: str
     adaptive_retention_settings: AdaptiveRetentionSettings | None
     random_card_percent: float = 0.0
+    limit_unit: str = LIMIT_UNIT_REVIEWS
 
     def saved_settings(self, spec: StudySessionFormSpec) -> dict[str, Any]:
         saved: dict[str, Any] = {
@@ -95,6 +117,8 @@ class StudySessionRequest:
             spec.minimum_storage_key: self.minimum,
             "order_index": self.order_index,
         }
+        if spec.limit_unit_available:
+            saved[LIMIT_UNIT_SETTINGS_KEY] = self.limit_unit
         if self.extra_search:
             saved["search_filter"] = self.extra_search
         if spec.random_card_available:
@@ -316,15 +340,16 @@ class StudySessionFormController(BaseWebDialogController):
         self._request_rerender()
 
     def _request_from_draft(self, *, same_day_only: bool) -> StudySessionRequest:
+        counts_cards = self.draft.limit_unit == LIMIT_UNIT_CARDS
         minimum = _form_int(
             self.draft.minimum,
-            label=self.spec.minimum_label,
+            label=self.spec.minimum_cards_label if counts_cards else self.spec.minimum_label,
             minimum=0,
             maximum=self.spec.maximum_value,
         )
         maximum = _form_int(
             self.draft.maximum,
-            label=self.spec.maximum_label,
+            label=self.spec.maximum_cards_label if counts_cards else self.spec.maximum_label,
             minimum=1,
             maximum=self.spec.maximum_value,
         )
@@ -382,12 +407,15 @@ class StudySessionFormController(BaseWebDialogController):
                 if self.spec.random_card_available
                 else 0.0
             ),
+            limit_unit=LIMIT_UNIT_CARDS if counts_cards else LIMIT_UNIT_REVIEWS,
         )
 
     def _apply_form_payload(self, payload: Mapping[str, Any]) -> None:
         expected = _form_keys(len(self.retentions), self.adaptive_available)
         if self.spec.random_card_available:
             expected.add("random_card_percent")
+        if self.spec.limit_unit_available:
+            expected.add(COUNT_CARDS_FIELD)
         actual = set(payload)
         if actual != expected:
             missing = sorted(expected - actual)
@@ -402,11 +430,14 @@ class StudySessionFormController(BaseWebDialogController):
                 + (f": {'; '.join(details)}" if details else ".")
             )
 
-        string_keys = expected - _checkbox_keys(self.adaptive_available)
+        checkbox_keys = _checkbox_keys(self.adaptive_available)
+        if self.spec.limit_unit_available:
+            checkbox_keys.add(COUNT_CARDS_FIELD)
+        string_keys = expected - checkbox_keys
         for key in string_keys:
             if not isinstance(payload[key], str):
                 raise BridgePayloadError(f"{key} must be text.")
-        for key in _checkbox_keys(self.adaptive_available):
+        for key in checkbox_keys:
             if not isinstance(payload[key], bool):
                 raise BridgePayloadError(f"{key} must be true or false.")
 
@@ -431,6 +462,11 @@ class StudySessionFormController(BaseWebDialogController):
             adaptive_flat=(payload["adaptive_flat"] if self.adaptive_available else "0"),
             adaptive_s_multi=(payload["adaptive_s_multi"] if self.adaptive_available else "0"),
             adaptive_d_multi=(payload["adaptive_d_multi"] if self.adaptive_available else "0"),
+            limit_unit=(
+                LIMIT_UNIT_CARDS
+                if self.spec.limit_unit_available and payload[COUNT_CARDS_FIELD]
+                else LIMIT_UNIT_REVIEWS
+            ),
         )
 
     def _set_retention_editor_expanded(self, payload: Mapping[str, Any]) -> None:
@@ -461,6 +497,11 @@ def _draft_from_saved(
     return replace(
         draft,
         random_card_percent=_saved_random_card_percent(saved.get("random_card_percent", 0)),
+        limit_unit=(
+            _saved_limit_unit(saved.get(LIMIT_UNIT_SETTINGS_KEY))
+            if spec.limit_unit_available
+            else LIMIT_UNIT_REVIEWS
+        ),
         search_filter=(str(saved["search_filter"]) if "search_filter" in saved else ""),
         minimum=str(
             _bounded_int(
@@ -490,6 +531,10 @@ def _draft_from_saved(
         adaptive_s_multi=_number_text(adaptive.s_multi),
         adaptive_d_multi=_number_text(adaptive.d_multi),
     )
+
+
+def _saved_limit_unit(value: object) -> str:
+    return str(value) if value in LIMIT_UNITS else LIMIT_UNIT_REVIEWS
 
 
 def _saved_random_card_percent(value: object) -> str:

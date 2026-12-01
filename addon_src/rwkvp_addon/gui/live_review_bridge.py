@@ -42,9 +42,19 @@ from ..live_review_startup import (
     prepare_live_review_candidates_for_deck,
     refresh_live_review_candidates_for_deck,
 )
-from ..live_review_termination import LiveReviewLifecycleTrace
+from ..live_review_termination import (
+    LiveReviewLifecycleTrace,
+    answer_before_processed_review_message,
+    newest_review_bounding_an_answer,
+)
+from ..model_generation import model_generation_capabilities
 from ..progress import CancelledError
-from ..review_load_policy import can_satisfy_minimum_retention, is_same_day_elapsed
+from ..review_load_policy import (
+    LIMIT_UNIT_CARDS,
+    LIMIT_UNIT_REVIEWS,
+    can_satisfy_minimum_retention,
+    is_same_day_elapsed,
+)
 from ..runtime import manager_for_mw, store_for_mw
 from .checkpoint_failure import handle_checkpoint_failure
 from .common import ProgressStage, run_with_progress_stages, show_quiet_info
@@ -276,6 +286,7 @@ def show_active_review_prototype(
     retentions: tuple[DeckRetention, ...] | None = None,
     review_limit: int | None = None,
     minimum_review_limit: int = 0,
+    limit_unit: str = LIMIT_UNIT_REVIEWS,
     order_index: int | None = None,
     same_day_only: bool = False,
     extra_search: str | None = None,
@@ -296,6 +307,7 @@ def show_active_review_prototype(
             same_day_reentry_delay_reviews=(live_review_sameday_reentry_delay_reviews(config)),
             review_limit=review_limit,
             minimum_review_limit=int(minimum_review_limit),
+            limit_unit=limit_unit,
             minimum_retention_extra_quantum=minimum_review_widening_extra(config),
             order_index=(
                 int(FilteredDeckOrder.RETRIEVABILITY_ASCENDING)
@@ -401,6 +413,11 @@ def _start_active_review_from_request(request: _LiveReviewStartRequest) -> None:
                 )
                 native_active = coordinator.activate_native_session()
                 if not native_active:
+                    if not coordinator.has_predictable_candidates():
+                        # Every candidate lacks a prediction (v2o before a card's
+                        # first learning step): the ordinary "no cards" result.
+                        release_pending_resources()
+                        return bootstrap, None, None, None
                     raise RuntimeError(
                         "RWKV-SRS could not create the deferred native Live Session."
                     )
@@ -605,6 +622,7 @@ def _build_termination_diagnostic_details(session, *, reason_code: str) -> str:
                 "same_day_only": bool(request.same_day_only),
                 "minimum_review_limit": int(request.settings.minimum_review_limit),
                 "review_limit": request.settings.review_limit,
+                "limit_unit": request.settings.limit_unit,
             }
         ),
         "coordinator": {
@@ -850,9 +868,23 @@ def _on_reviewer_did_answer_card(_reviewer, card, ease: int) -> None:
             ),
         )
     except Exception as exc:
+        # Read the clock before the stop releases the session's state.
+        clock_message = _answer_clock_message(_active_prediction_coordinator, card)
+        if clock_message is not None:
+            _record_live_review_trace(
+                "answer_before_processed_review",
+                phase="answer_applied",
+                session=_active_session,
+                card_id=int(card.id),
+                error=f"{type(exc).__name__}: {exc}",
+            )
         _stop_live_review_session(mw.col, show_retention=False)
         show_web_warning(
-            f"RWKV Live Session stopped because the answered review could not be processed: {exc}",
+            clock_message
+            or (
+                "RWKV Live Session stopped because the answered review could not be "
+                f"processed: {exc}"
+            ),
             title=_LIVE_SESSION_TITLE,
             parent=mw,
         )
@@ -881,8 +913,16 @@ def _on_reviewer_did_answer_card(_reviewer, card, ease: int) -> None:
         return
     if result.status == LiveBridgeStatus.STOPPED_LIMIT:
         _hide_live_review_status_overlay()
-        message = _review_limit_reached_message(getattr(result, "reviews_done", None))
-        tooltip("RWKV Live Session maximum review limit reached.", parent=mw)
+        counts_cards = _session_counts_cards(session)
+        message = _review_limit_reached_message(
+            getattr(result, "reviews_done", None),
+            cards_done=getattr(result, "cards_done", None) if counts_cards else None,
+        )
+        tooltip(
+            "RWKV Live Session maximum "
+            f"{'card' if counts_cards else 'review'} limit reached.",
+            parent=mw,
+        )
         shown = _clear_active_session_after_stop_with_options(
             show_retention=True,
             retention_message=message,
@@ -1114,6 +1154,34 @@ def _on_undo_state_did_change(_info) -> None:
         _disable_redo_action()
 
 
+def _answer_clock_message(coordinator, card) -> str | None:
+    """Why an answer could not be processed, when this device's clock is the reason.
+
+    Anki has just written the answer with the current time as its ID, so the
+    current time stands for it here: the failed path may not have a row. Never
+    raises: it runs inside the failure handler.
+    """
+
+    try:
+        history = getattr(coordinator, "history", None)
+        latest_by_card = getattr(history, "latest_revlog_id_by_card", None) or {}
+        generation = getattr(coordinator, "runtime_generation", None)
+        raw_collection = model_generation_capabilities(generation).raw_collection
+        newest = newest_review_bounding_an_answer(
+            card_latest_review_id=latest_by_card.get(int(card.id)),
+            checkpoint_last_review_id=(
+                manager_for_mw(mw).current_last_review_id() if raw_collection else None
+            ),
+            raw_collection=raw_collection,
+        )
+        return answer_before_processed_review_message(
+            answer_time_ms=int(time.time() * 1_000),
+            newest_review_id=newest,
+        )
+    except Exception:
+        return None
+
+
 def _load_answer_review_row(card):
     coordinator = _active_prediction_coordinator
     if coordinator is None:
@@ -1295,6 +1363,7 @@ def _live_review_history_context(
         ),
         review_limit=settings.review_limit if settings is not None else None,
         minimum_review_limit=(int(settings.minimum_review_limit) if settings is not None else 0),
+        limit_unit=settings.limit_unit if settings is not None else LIMIT_UNIT_REVIEWS,
         order_index=int(settings.order_index) if settings is not None else None,
         model_id=configured_runtime_model_id(config),
         fsrs_comparison_enabled=bool(getattr(session, "fsrs_comparison_enabled", True)),
@@ -1335,13 +1404,14 @@ def _potential_review_count_text(
     settings: LiveReviewSettings,
     coordinator: LiveReviewPredictionCoordinator | None = None,
 ) -> str:
+    # A card limit counts cards, so the potential session size is in cards too.
+    unit = "card" if settings.limit_unit == LIMIT_UNIT_CARDS else "review"
     if bootstrap.initial_prediction_deferred and coordinator is not None:
         initial = coordinator.native_current_universe_result
         if initial is not None:
             below_dr = int(initial.eligible_count)
             if int(settings.minimum_review_limit) <= 0:
-                noun = "review" if below_dr == 1 else "reviews"
-                return f"Found {below_dr} potential {noun}."
+                return f"Found {_counted(below_dr, f'potential {unit}')}."
             active = int(initial.active_count)
             noun = "card" if active == 1 else "cards"
             return (
@@ -1349,15 +1419,16 @@ def _potential_review_count_text(
             )
     below_dr = sum(1 for candidate in bootstrap.candidates if candidate.eligible)
     if int(settings.minimum_review_limit) <= 0:
-        noun = "review" if below_dr == 1 else "reviews"
-        return f"Found {below_dr} potential {noun}."
+        return f"Found {_counted(below_dr, f'potential {unit}')}."
     widenable = sum(
         1
         for candidate in bootstrap.candidates
         if _candidate_can_be_selected_with_minimum(candidate)
     )
-    noun = "review" if widenable == 1 else "reviews"
-    return f"Found {widenable} potential {noun} ({below_dr} below desired retention)."
+    return (
+        f"Found {_counted(widenable, f'potential {unit}')} "
+        f"({below_dr} below desired retention)."
+    )
 
 
 def _candidate_can_be_selected_with_minimum(candidate) -> bool:
@@ -1376,55 +1447,65 @@ def _candidate_is_intraday(candidate) -> bool:
     return is_same_day_elapsed(elapsed_days)
 
 
-def _review_limit_reached_message(reviews_done: int | None) -> str:
+def _counted(count: int, noun: str) -> str:
+    return f"{count} {noun}" if count == 1 else f"{count} {noun}s"
+
+
+def _count_or_zero(value) -> int:
     try:
-        count = int(reviews_done)
+        return max(0, int(value))
     except (TypeError, ValueError):
-        count = 0
-    if count == 1:
-        return "Maximum review limit reached. Nice work - you completed 1 RWKV Live review."
-    return (
-        "Maximum review limit reached. Nice work - you completed "
-        f"{max(0, count)} RWKV Live reviews."
-    )
+        return 0
+
+
+def _review_limit_reached_message(
+    reviews_done: int | None,
+    *,
+    cards_done: int | None = None,
+) -> str:
+    """Report a reached maximum; ``cards_done`` is given for a card limit."""
+
+    reviews = _counted(_count_or_zero(reviews_done), "RWKV Live review")
+    if cards_done is None:
+        return f"Maximum review limit reached. Nice work - you completed {reviews}."
+    cards = _counted(_count_or_zero(cards_done), "card")
+    return f"Maximum card limit reached. Nice work - you completed {reviews} of {cards}."
 
 
 def _live_exhaustion_complete_message(session) -> str:
     review_count = _session_reviews_done(session)
     minimum = _session_minimum_review_limit(session)
-    review_word = "review" if review_count == 1 else "reviews"
+    counts_cards = _session_counts_cards(session)
+    unit = "card" if counts_cards else "review"
+    progress = _session_cards_done(session) if counts_cards else review_count
+    completed_text = _counted(review_count, "RWKV Live review")
+    if counts_cards:
+        completed_text += f" of {_counted(progress, 'card')}"
+    none_left = "No additional cards below desired retention were found."
     if minimum <= 0:
-        return (
-            "Nice work - you completed "
-            f"{review_count} RWKV Live {review_word}. No additional cards below "
-            "desired retention were found."
-        )
+        return f"Nice work - you completed {completed_text}. {none_left}"
 
-    minimum_word = "review" if minimum == 1 else "reviews"
-    if review_count >= minimum:
-        verb = "met" if review_count == minimum else "exceeded"
-        completed = (
-            ""
-            if review_count == minimum
-            else f" by completing {review_count} RWKV Live {review_word}"
-        )
-        return (
-            "Nice work - you "
-            f"{verb} your minimum review threshold of {minimum} RWKV Live "
-            f"{minimum_word}{completed}. No additional cards below desired "
-            "retention were found."
-        )
+    threshold = f"your minimum {unit} threshold of {_counted(minimum, f'RWKV Live {unit}')}"
+    if progress >= minimum:
+        verb = "met" if progress == minimum else "exceeded"
+        completed = "" if progress == minimum else f" by completing {completed_text}"
+        return f"Nice work - you {verb} {threshold}{completed}. {none_left}"
     return (
         "No additional cards below desired retention were found before reaching "
-        f"your minimum review threshold of {minimum} RWKV Live {minimum_word}."
+        f"{threshold}."
     )
 
 
 def _session_reviews_done(session) -> int:
-    try:
-        return max(0, int(getattr(session, "reviews_done", 0)))
-    except (TypeError, ValueError):
-        return 0
+    return _count_or_zero(getattr(session, "reviews_done", 0))
+
+
+def _session_cards_done(session) -> int:
+    return _count_or_zero(getattr(session, "cards_done", 0))
+
+
+def _session_counts_cards(session) -> bool:
+    return getattr(session, "limit_unit", LIMIT_UNIT_REVIEWS) == LIMIT_UNIT_CARDS
 
 
 def _session_minimum_review_limit(session) -> int:
@@ -2139,11 +2220,12 @@ def _live_review_remaining_count(session: LiveReviewBridgeSession) -> int | None
         limit = int(session.review_limit)
     except (AttributeError, TypeError, ValueError):
         return None
-    try:
-        reviews_done = int(session.reviews_done)
-    except (AttributeError, TypeError, ValueError):
-        reviews_done = 0
-    return min(9999, max(0, limit - reviews_done))
+    done = (
+        _session_cards_done(session)
+        if _session_counts_cards(session)
+        else _session_reviews_done(session)
+    )
+    return min(9999, max(0, limit - done))
 
 
 def _update_live_review_status_overlay() -> None:

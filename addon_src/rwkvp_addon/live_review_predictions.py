@@ -25,7 +25,11 @@ from .live_review_engine import (
     LiveReviewEngine,
     _candidate_static_values,
 )
-from .model_generation import model_generation_uses_exact_timestamps, model_generation_uses_v5o
+from .model_generation import (
+    model_generation_uses_exact_timestamps,
+    model_generation_uses_v2o,
+    model_generation_uses_v5o,
+)
 from .review_load_policy import minimum_retention_extra_required
 from .review_rows import (
     NEW_CARD_ELAPSED,
@@ -38,7 +42,8 @@ from .review_rows import (
     review_row_build_context_from_rows,
 )
 from .runtime_inputs import RuntimeInputContext, input_context_for_generation
-from .timestamp_context import timestamp_ms_from_seconds
+from .timestamp_context import MILLISECONDS_PER_DAY, timestamp_ms_from_seconds
+from .v2o_inputs import V2oInputContext
 from .v5o_history import add_v5o_source_facts
 from .v5o_review_rows import V5oInputContext
 from .vendor_bootstrap import require_rwkv_live_candidate_seed
@@ -176,6 +181,57 @@ class LiveReviewHistoryState:
         )
         self._rollback_by_review_id: dict[int, _ReviewRollbackSnapshot] = {}
         self._prediction_rows_by_card: dict[int, dict[str, Any]] = {}
+        self._exact_day_phase_ms: int | None = None
+
+    def count_days_from_phase(self, rollover_phase_ms: int | None) -> None:
+        """Count elapsed days from the checkpoint's saved day boundary.
+
+        RWKV-SRS takes v2o and v5o days from exact timestamps and the phase
+        saved in the checkpoint, not from Anki's current cutoff. After the
+        rollover hour, the time zone or daylight saving time moves the cutoff,
+        the two differ for a card last reviewed between them: RWKV-SRS selects
+        it under one retention target and the same-day rule here would judge it
+        under the other and drop it. With a phase, elapsed days are RWKV-SRS's:
+        ``day(target) - day(last review)`` with ``day(t) = (t - phase) // day``,
+        never below zero. ``None`` (v1) keeps this history's day offsets, which
+        are the ones v1 gives RWKV-SRS.
+        """
+
+        self._exact_day_phase_ms = None if rollover_phase_ms is None else int(rollover_phase_ms)
+        self._prediction_rows_by_card.clear()
+
+    def same_day_card_ids(
+        self,
+        card_ids: Iterable[int],
+        *,
+        target_timestamp_seconds: float,
+    ) -> tuple[int, ...]:
+        """Cards last reviewed on the target's day, without building prediction rows."""
+
+        last_by_card = self.last_by_card
+        same_day: list[int] = []
+        phase = self._exact_day_phase_ms
+        if phase is not None:
+            target_ms = timestamp_ms_from_seconds(target_timestamp_seconds)
+            target_day = (target_ms - phase) // MILLISECONDS_PER_DAY
+            for card_id in card_ids:
+                normalized = int(card_id)
+                last_review = last_by_card.get(normalized)
+                if last_review is None:
+                    continue
+                if (int(last_review.review_id) - phase) // MILLISECONDS_PER_DAY >= target_day:
+                    same_day.append(normalized)
+            return tuple(same_day)
+        target_day_offset = self.prediction_target_day_offset(target_timestamp_seconds)
+        for card_id in card_ids:
+            normalized = int(card_id)
+            last_review = last_by_card.get(normalized)
+            if last_review is None:
+                continue
+            elapsed_days = target_day_offset - float(last_review.day_offset)
+            if 0.0 <= elapsed_days < 1.0:
+                same_day.append(normalized)
+        return tuple(same_day)
 
     @property
     def review_data(self) -> ReviewData:
@@ -218,7 +274,7 @@ class LiveReviewHistoryState:
             self.decks,
         )
         if self.history_generation == "v5o" and card != self.cards.get(normalized_card_id):
-            raise ValueError("V5 retained-card metadata changed. Rebuild the checkpoint.")
+            raise ValueError("v5o retained-card metadata changed. Rebuild the checkpoint.")
         if card is not None:
             self.cards[normalized_card_id] = card
             self._prediction_rows_by_card.pop(normalized_card_id, None)
@@ -285,6 +341,13 @@ class LiveReviewHistoryState:
         aligned_target = review_id / 1_000.0
         raw_target_day = day_offset_for_timestamp(aligned_target, self.next_day_at)
         target_day = raw_target_day - self.day_offset_origin
+        phase = self._exact_day_phase_ms
+        phase_target_day = (
+            None
+            if phase is None
+            else (timestamp_ms_from_seconds(target_timestamp_seconds) - phase)
+            // MILLISECONDS_PER_DAY
+        )
         cached_rows = self._prediction_rows_by_card
         cards = self.cards
         last_by_card = self.last_by_card
@@ -324,7 +387,14 @@ class LiveReviewHistoryState:
                     row["elapsed_days"] = NEW_CARD_ELAPSED
                 row["elapsed_seconds"] = NEW_CARD_ELAPSED
             else:
-                if created or day_changed:
+                if phase_target_day is not None:
+                    # RWKV-SRS's own days (see count_days_from_phase).
+                    row["elapsed_days"] = max(
+                        0,
+                        phase_target_day
+                        - (int(last_review.review_id) - phase) // MILLISECONDS_PER_DAY,
+                    )
+                elif created or day_changed:
                     row["elapsed_days"] = target_day - last_review.day_offset
                 elapsed_seconds = (review_id - int(last_review.review_id)) / 1_000.0
                 row["elapsed_seconds"] = (
@@ -498,8 +568,13 @@ class LiveReviewPredictionCoordinator:
         )
         self._uses_exact_timestamps = model_generation_uses_exact_timestamps(runtime_generation)
         self._uses_v5o = model_generation_uses_v5o(runtime_generation)
+        self._uses_v2o = model_generation_uses_v2o(runtime_generation)
+        self._runtime_generation = runtime_generation
+        # v2o availability changes made by Live answers, keyed by review ID, so
+        # an undo can revert them exactly (v2o goal D10).
+        self._v2o_availability_undo: dict[int, Any] = {}
         runtime_input_context = getattr(runtime_session, "input_context", None)
-        expected_context_type = V5oInputContext
+        expected_context_type = V2oInputContext if self._uses_v2o else V5oInputContext
         self._input_context = (
             (
                 runtime_input_context
@@ -509,6 +584,7 @@ class LiveReviewPredictionCoordinator:
             if self._uses_exact_timestamps
             else None
         )
+        self._count_days_as_the_checkpoint_does()
         self._native_session: Any | None = None
         self._native_initial_result: Any | None = None
         self._native_start_selection: Any | None = None
@@ -521,6 +597,12 @@ class LiveReviewPredictionCoordinator:
         # the diagnostic API if (and only if) a quiet exhaustion scan needs to
         # advance beyond the ordinary post-answer refresh.
         self._last_refresh_card_ids: tuple[int, ...] | None = ()
+
+    def _count_days_as_the_checkpoint_does(self) -> None:
+        context = self._input_context
+        self.history.count_days_from_phase(
+            None if context is None else context.rollover_phase_ms
+        )
 
     @property
     def in_flight(self) -> bool:
@@ -594,8 +676,8 @@ class LiveReviewPredictionCoordinator:
         if order is None:
             return False
         card_ids = self.engine.candidate_universe_card_ids
-        if self._uses_v5o:
-            card_ids = tuple(cid for cid in card_ids if cid in self.history.last_by_card)
+        if self._uses_v5o or self._uses_v2o:
+            card_ids = tuple(cid for cid in card_ids if self._can_predict(cid))
         if not card_ids:
             return False
         target, target_ms = self._target_timestamp(target_timestamp_seconds)
@@ -629,9 +711,9 @@ class LiveReviewPredictionCoordinator:
         start_selection = self._initial_native_selection(
             live,
             initial_result,
-            exclude_card_ids=self._intraday_card_ids_at_day(
+            exclude_card_ids=self.history.same_day_card_ids(
                 card_ids,
-                target_day_offset=target_day_offset,
+                target_timestamp_seconds=target,
             ),
         )
         self._native_start_selection = start_selection
@@ -672,6 +754,12 @@ class LiveReviewPredictionCoordinator:
         self.engine.disable_native_prediction_selection()
         if live is not None:
             live.close()
+
+    @property
+    def runtime_generation(self) -> str:
+        """The model generation of the runtime this session predicts with."""
+
+        return str(self._runtime_generation)
 
     def process_answer(self, row: dict[str, Any]) -> tuple[float | None, Any]:
         if self._native_session is None:
@@ -726,13 +814,12 @@ class LiveReviewPredictionCoordinator:
         target, target_ms = self._target_timestamp(target_timestamp_seconds)
         materialized = tuple(candidates)
         without_history = ()
-        if self._uses_v5o:
+        if self._uses_v5o or self._uses_v2o:
             without_history = tuple(
-                int(c.card_id) for c in materialized
-                if int(c.card_id) not in self.history.last_by_card
+                int(c.card_id) for c in materialized if not self._can_predict(int(c.card_id))
             )
             materialized = tuple(
-                c for c in materialized if int(c.card_id) in self.history.last_by_card
+                c for c in materialized if self._can_predict(int(c.card_id))
             )
         requested_ids = {int(candidate.card_id) for candidate in materialized}
         contained_card_ids = getattr(
@@ -821,9 +908,9 @@ class LiveReviewPredictionCoordinator:
         if not reconciled_result.selected and self.engine._minimum_fill_active():
             widening_exclusions = (
                 *exclude_card_ids,
-                *self._intraday_card_ids_at_day(
+                *self.history.same_day_card_ids(
                     desired_card_ids,
-                    target_day_offset=target_day_offset,
+                    target_timestamp_seconds=target,
                 ),
             )
         selection_result = self._initial_native_selection(
@@ -1053,23 +1140,51 @@ class LiveReviewPredictionCoordinator:
     ) -> None:
         if self._uses_exact_timestamps:
             current = self._require_input_context()
-            updated = input_context_for_generation(
-                review_data, "v5o"
-            )
+            updated = input_context_for_generation(review_data, self._runtime_generation)
             if isinstance(current, V5oInputContext) and current.cards != updated.cards:
-                raise ValueError("V5 retained-card catalog changed. Rebuild the checkpoint.")
+                raise ValueError("v5o retained-card catalog changed. Rebuild the checkpoint.")
+            # v2o catalog changes during a session wait for the next lease (D8);
+            # its availability follows the refreshed rows.
             self._input_context = replace(updated, rollover_phase_ms=current.rollover_phase_ms)
+            self._v2o_availability_undo.clear()
         self.history = LiveReviewHistoryState(review_data)
         self.history.context = context
+        self._count_days_as_the_checkpoint_does()
 
     def load_new_review_rows_for_card(self, col, card_id: int) -> list[dict[str, Any]]:
         rows = self.history.load_new_review_rows_for_card(col, card_id)
-        if self._uses_exact_timestamps:
+        if self._uses_v2o:
+            context = self._require_input_context()
+            for row in rows:
+                token = context.availability.observe(row)
+                self._v2o_availability_undo[int(row["review_id"])] = token
+        elif self._uses_exact_timestamps:
             self._update_input_context_for_loaded_card(int(card_id))
         return rows
 
     def rollback_review(self, review_id: int) -> bool:
+        if self._uses_v2o and int(review_id) in self._v2o_availability_undo:
+            self._require_input_context().availability.undo(
+                self._v2o_availability_undo.pop(int(review_id))
+            )
         return self.history.rollback_review(review_id)
+
+    def has_predictable_candidates(self) -> bool:
+        """Whether the session has any card its generation can rank at all."""
+
+        return any(
+            self._can_predict(int(card_id))
+            for card_id in self.engine.candidate_universe_card_ids
+        )
+
+    def _can_predict(self, card_id: int) -> bool:
+        """v5o: a retained answer exists; v2o: RWKV-SRS's learn-start rule (D10)."""
+
+        if self._uses_v2o:
+            return self._require_input_context().prediction_available(int(card_id))
+        if self._uses_v5o:
+            return int(card_id) in self.history.last_by_card
+        return True
 
     def _run_native_job(
         self,
@@ -1212,10 +1327,8 @@ class LiveReviewPredictionCoordinator:
             if card_ids is not None
             else tuple(candidates_by_card)
         )
-        if self._uses_v5o:
-            normalized_ids = tuple(
-                cid for cid in normalized_ids if cid in self.history.last_by_card
-            )
+        if self._uses_v5o or self._uses_v2o:
+            normalized_ids = tuple(cid for cid in normalized_ids if self._can_predict(cid))
         if not normalized_ids:
             return ()
         rows, _elapsed_days = self.history.prediction_inputs_for_card_ids(
@@ -1268,7 +1381,7 @@ class LiveReviewPredictionCoordinator:
         context = self._require_input_context()
         card = self.history.cards.get(int(card_id))
         if context.cards.get(card_id) != card:
-            raise ValueError("V5 retained-card metadata changed. Rebuild the checkpoint.")
+            raise ValueError("v5o retained-card metadata changed. Rebuild the checkpoint.")
 
     def _rollover_kwargs(self) -> dict[str, int]:
         if not self._uses_exact_timestamps:
@@ -1278,7 +1391,7 @@ class LiveReviewPredictionCoordinator:
         }
 
     def _native_day_kwargs(self, target: float, *, initial: bool = False) -> dict[str, float]:
-        if self._uses_v5o:
+        if self._uses_exact_timestamps:
             return {}
         name = "initial_target_day_offset" if initial else "target_day_offset"
         return {name: target}
@@ -1292,7 +1405,7 @@ class LiveReviewPredictionCoordinator:
     ) -> dict[str, int | float]:
         if self._uses_exact_timestamps:
             if target_timestamp_ms is None:  # pragma: no cover - helper invariant
-                raise RuntimeError("V5o Live target timestamp is unavailable.")
+                raise RuntimeError("v5o Live target timestamp is unavailable.")
             name = (
                 "initial_target_timestamp_ms" if initial else "target_timestamp_ms"
             )
@@ -1345,27 +1458,6 @@ class LiveReviewPredictionCoordinator:
             if current_tie != replacement_tie:
                 changed.append(candidate)
         return tuple(changed)
-
-    def _intraday_card_ids_at_day(
-        self,
-        card_ids: Iterable[int],
-        *,
-        target_day_offset: float,
-    ) -> tuple[int, ...]:
-        """Return existing same-day cards without rebuilding prediction rows."""
-
-        target_day = float(target_day_offset)
-        last_by_card = self.history.last_by_card
-        intraday: list[int] = []
-        for card_id in card_ids:
-            normalized = int(card_id)
-            last_review = last_by_card.get(normalized)
-            if last_review is None:
-                continue
-            elapsed_days = target_day - float(last_review.day_offset)
-            if 0.0 <= elapsed_days < 1.0:
-                intraday.append(normalized)
-        return tuple(intraday)
 
     def _mixed_native_selection(
         self, live: Any, *, select_limit: int, extra_exclusions: Iterable[int] = ()

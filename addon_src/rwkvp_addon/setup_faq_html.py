@@ -1,6 +1,21 @@
 from __future__ import annotations
 
 from .modal_html import render_notice
+from .model_generation import (
+    MODEL_GENERATIONS,
+    model_generation_deprecation_notice,
+    model_generation_is_deprecated,
+)
+
+
+def _deprecated_generation_notices() -> str:
+    """The notice of every deprecated generation, in the words used elsewhere."""
+    return "\n".join(
+        render_notice(model_generation_deprecation_notice(generation) or "", tone="warning")
+        for generation in MODEL_GENERATIONS
+        if model_generation_is_deprecated(generation)
+    )
+
 
 _FAQ_SECTIONS: tuple[tuple[str, str, str], ...] = (
     (
@@ -37,6 +52,10 @@ days.</p>
                 tone="success",
             )
         }
+<p>The <strong>Reviews/Cards</strong> switch under these limits sets what they
+count. Reviews counts every answer, so a card you answer again later in the
+session counts again. Cards counts each card once per session, however often
+it comes back during it.</p>
 {
             render_notice(
                 "Recommended sort orders: Ascending Retrievability or Relative Overdueness.",
@@ -105,6 +124,38 @@ retention and enter the Live Session.</p>
 """.strip(),
     ),
     (
+        "generations",
+        "What are RWKV v1 and v2o?",
+        f"""
+<p>v1 and v2o are generations of the RWKV model: versions that read your review
+history differently and support different features. New installations start on
+v2o. An existing installation keeps the generation it was already using.</p>
+<ul>
+  <li><strong>v2o</strong> supports RWKV Immediate, including Live Sessions. It
+  cannot predict a card until that card has a learning review. A card imported
+  together with its scheduling, for example, may have none; v2o then leaves it
+  out of Live Sessions.</li>
+  <li><strong>v1</strong> supports RWKV Immediate, RWKV Forgetting Curve, and the
+  experimental Behavior Lab.</li>
+</ul>
+{
+            render_notice(
+                "To change generation, open Settings → Advanced → RWKV Generation. Each "
+                "generation has its own checkpoint, so the first time you switch, build "
+                "one from RWKV → Manage Checkpoint. Switching back reuses the checkpoint "
+                "that generation already has.",
+                tone="info",
+            )
+        }
+<p>To see which generation predicts your own reviews better, choose
+<strong>Compare Generations</strong> next to that setting. It builds each
+generation’s state from your review history and scores them on the same
+reviews. Lower LogLoss and RMSE(bins) are better. On a large collection this
+takes a while.</p>
+{_deprecated_generation_notices()}
+""".strip(),
+    ),
+    (
         "checkpoint",
         "What is a checkpoint?",
         f"""
@@ -160,7 +211,7 @@ predictable.</p>
         }
 <p>As an optional workaround, create a filtered deck on your computer: on the
 <strong>Decks</strong> screen, click the deck’s <strong>gear icon</strong>, open
-<strong>RWKV (Immediate)</strong> or <strong>RWKV (Forgetting Curve)</strong>,
+<strong>RWKV (Immediate)</strong> or, on v1, <strong>RWKV (Forgetting Curve)</strong>,
 then choose <strong>Generate Filtered Deck…</strong>. After syncing, you can
 study that filtered deck on another device.</p>
 {
@@ -215,7 +266,7 @@ information cannot be recovered from Anki’s history.</p>
         }
 <h3 class="setup-faq-answer-heading">Evaluation and calibration</h3>
 <p>Open Anki’s <strong>RWKV</strong> menu, choose
-<strong>Evaluate Immediate</strong> or <strong>Evaluate Forgetting Curve</strong>,
+<strong>Evaluate Immediate</strong> or, on v1, <strong>Evaluate Forgetting Curve</strong>,
 then choose <strong>Evaluate…</strong> and run the evaluation.</p>
 <p>The results compare predicted recall with what you actually remembered:</p>
 <ul>
@@ -250,6 +301,23 @@ remembered. Results closer to the diagonal line are better calibrated.</p>
         }
 <p>You can still calculate, inspect, evaluate, and use forgetting curves, but
 expect a less polished experience than RWKV Immediate.</p>
+{
+            render_notice(
+                "Forgetting Curve needs RWKV v1. While v2o is selected, the Forgetting "
+                "Curve menus are hidden and its settings are disabled.",
+                tone="info",
+            )
+        }
+<p>To turn it on, do one of the following:</p>
+<ul>
+  <li>Open <strong>Settings → General</strong>, choose <strong>Run Setup
+  Wizard</strong>, and answer <strong>Yes, calculate forgetting curves</strong>.</li>
+  <li>Choose <strong>v1</strong> under <strong>Settings → Advanced → RWKV
+  Generation</strong> and turn on <strong>Calculate Forgetting Curves</strong>
+  under <strong>Settings → General</strong>.</li>
+</ul>
+<p>RWKV then needs v1’s checkpoint built with forgetting curves: open
+<strong>RWKV → Manage Checkpoint</strong> to build or rebuild it.</p>
 """.strip(),
     ),
     (
@@ -281,6 +349,13 @@ but Undo can rarely encounter one of those updates before the answer.</p>
                 tone="warning",
             )
         }
+<h3 class="setup-faq-answer-heading">A Live Session can show an imported, overdue card late</h3>
+<p>This concerns only a collection into which you imported a deck together with
+its scheduling, and only cards that were already overdue when that collection
+was created. Until such a card is reviewed once in this collection, Anki places
+it after the next card of a Live Session, so it can appear later than RWKV
+intended, sometimes only at the end of the session. Every card is still shown,
+and every answer is recorded as usual.</p>
 """.strip(),
     ),
 )

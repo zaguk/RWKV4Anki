@@ -42,13 +42,13 @@ from ..speed_test import (
     PREDICT_MANY_SPEED_TEST_SIZES,
     capped_curve_speed_test_rows,
     capped_process_speed_test_rows,
+    predictable_state_backed_card_ids,
     run_live_prediction_speed_test,
     run_predict_many_speed_test,
     run_process_many_curve_speed_test,
     run_process_many_speed_test,
     speed_test_checkpoint_is_usable,
     speed_test_modes,
-    state_backed_prediction_card_ids,
 )
 from ..speed_test_html import (
     render_curve_speed_test_html,
@@ -168,9 +168,9 @@ def show_predict_many_speed_test(
             "Finding cards with processed RWKV state for speed test",
         )
         all_card_ids = sorted(int(card_id) for card_id in find_cards(col, ""))
-        eligible_card_ids = state_backed_prediction_card_ids(
+        eligible_card_ids = predictable_state_backed_card_ids(
             all_card_ids,
-            review_load.review_data.last_by_card,
+            review_load.review_data,
         )
         maximum = max(PREDICT_MANY_SPEED_TEST_SIZES)
         latest_review = latest_collection_review_timestamp_seconds(col)
@@ -553,9 +553,9 @@ def show_live_prediction_speed_test(
             "Finding state-backed cards for the Live Session speed test",
         )
         all_card_ids = sorted(int(card_id) for card_id in find_cards(col, ""))
-        eligible_card_ids = state_backed_prediction_card_ids(
+        eligible_card_ids = predictable_state_backed_card_ids(
             all_card_ids,
-            review_load.review_data.last_by_card,
+            review_load.review_data,
         )
         latest_review = latest_collection_review_timestamp_seconds(col)
         target_timestamp = millisecond_aligned_timestamp_seconds(

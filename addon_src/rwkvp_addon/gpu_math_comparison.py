@@ -27,6 +27,8 @@ from .rwkv_processing import (
     runtime_process_many_input,
 )
 from .rwkv_runtime_resources import release_runtime_resources
+from .v2o_inputs import V2oInputContext
+from .v2o_runtime import rebuild_v2o_collection
 from .v5o_review_rows import V5oInputContext
 from .vendor_bootstrap import require_rwkv_srs
 
@@ -116,7 +118,9 @@ def run_gpu_math_comparison(
     if plan.model_generation not in MODEL_GENERATIONS or plan.predict_many_mode != "gpu":
         raise ValueError("GPU math comparison requires a supported generation and GPU prediction.")
     if plan.model_generation == "v5o" and not isinstance(plan.input_context, V5oInputContext):
-        raise ValueError("V5 GPU math comparison requires retained-history input context.")
+        raise ValueError("v5o GPU math comparison requires retained-history input context.")
+    if plan.model_generation == "v2o" and not isinstance(plan.input_context, V2oInputContext):
+        raise ValueError("v2o GPU math comparison requires raw-collection input context.")
     if not plan.rows or not plan.query_rows:
         raise ValueError(
             "GPU math comparison requires reviews and state-backed cards."
@@ -147,23 +151,15 @@ def run_gpu_math_comparison(
                     rollover_phase_ms=plan.input_context.rollover_phase_ms,
                     mode=plan.process_many_mode,
                 )
-            for start in range(0, len(plan.rows), PROCESS_MANY_CHUNK_SIZE):
-                progress.check_cancelled()
-                chunk = plan.rows[start : start + PROCESS_MANY_CHUNK_SIZE]
-                values = runtime.process_many(
-                    runtime_process_many_input(runtime, chunk, input_context=plan.input_context),
-                    mode=plan.process_many_mode,
-                    return_curves=False,
-                    batch_size=PROCESS_MANY_CHUNK_SIZE,
-                    num_threads=PROCESS_MANY_THREADS,
+            if isinstance(plan.input_context, V2oInputContext):
+                # v2o builds by whole-snapshot replay (v2o goal D18), one native call.
+                rebuild_v2o_collection(
+                    runtime, plan.rows, plan.input_context,
+                    mode=plan.process_many_mode, num_threads=PROCESS_MANY_THREADS,
                 )
-                if len(values) != len(chunk):
-                    raise RuntimeError(
-                        "RWKV process_many() returned an unaligned prediction count."
-                    )
-                progress.update(
-                    start + len(chunk), len(plan.rows), "Building disposable FP16 state"
-                )
+                progress.update(len(plan.rows), len(plan.rows), "Building disposable FP16 state")
+            else:
+                _process_rows(runtime, plan, progress)
             runtime.release_gpu()
             progress.check_cancelled()
             canonical_bytes = (
@@ -186,6 +182,9 @@ def run_gpu_math_comparison(
             scope_cards = tuple(
                 row for row in plan.input_context.catalog_rows() if row["card_id"] in queried_ids
             )
+        elif isinstance(plan.input_context, V2oInputContext):
+            # v2o selective loads take card IDs only.
+            scope_cards = tuple({"card_id": int(row["card_id"])} for row in plan.query_rows)
         for math_mode in ("fp32", "fp16"):
             progress.check_cancelled()
             runtime = None
@@ -234,6 +233,22 @@ def run_gpu_math_comparison(
             plan.predict_batch_size,
             plan.model_generation,
         )
+
+
+def _process_rows(runtime, plan, progress) -> None:
+    for start in range(0, len(plan.rows), PROCESS_MANY_CHUNK_SIZE):
+        progress.check_cancelled()
+        chunk = plan.rows[start : start + PROCESS_MANY_CHUNK_SIZE]
+        values = runtime.process_many(
+            runtime_process_many_input(runtime, chunk, input_context=plan.input_context),
+            mode=plan.process_many_mode,
+            return_curves=False,
+            batch_size=PROCESS_MANY_CHUNK_SIZE,
+            num_threads=PROCESS_MANY_THREADS,
+        )
+        if len(values) != len(chunk):
+            raise RuntimeError("RWKV process_many() returned an unaligned prediction count.")
+        progress.update(start + len(chunk), len(plan.rows), "Building disposable FP16 state")
 
 
 def _predict(runtime, plan, progress, math_mode, profile):

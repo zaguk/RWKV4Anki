@@ -1,6 +1,6 @@
 {
-  "model": "RWKV_trained_on_101_4999",
-  "model_generation": "v1",
+  "model": "v2o-w1-9000e15",
+  "model_generation": "v2o",
   "use_fp16_state": true,
   "save_checkpoint_every_reviews": 1000,
   "retain_multiple_model_generations": false,

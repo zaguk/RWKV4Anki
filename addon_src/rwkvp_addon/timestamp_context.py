@@ -38,7 +38,7 @@ def millisecond_aligned_timestamp_seconds(value: Any) -> float:
 
     Anki review ids and the exact-timestamp timestamp fields are signed integer
     milliseconds. Add-on-facing clocks still use seconds, so normalize those
-    values once before constructing query rows. Native V5 Live calls receive
+    values once before constructing query rows. Native v5o Live calls receive
     the resulting integer timestamp directly.
     """
 

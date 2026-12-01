@@ -1,4 +1,4 @@
-"""V5o retained-history inputs; learned clocks and summaries stay native."""
+"""v5o retained-history inputs; learned clocks and summaries stay native."""
 
 from __future__ import annotations
 
@@ -107,7 +107,7 @@ def v5o_live_candidate_input_row(row: Mapping[str, Any]) -> dict[str, int]:
 class V5oInputContext:
     """Immutable replay catalog and phase, with current inventory kept separate.
 
-    Deleted-card reviews can contribute to V5o-a's shared state. Their original
+    Deleted-card reviews can contribute to v5o-a's shared state. Their original
     hierarchy and creation time are unknown, never inferred from opaque IDs.
     They belong to the native replay catalog, not Anki's selectable inventory.
     """
@@ -137,7 +137,7 @@ class V5oInputContext:
     @classmethod
     def from_review_data(cls, review_data: ReviewData) -> V5oInputContext:
         catalog = dict(review_data.cards)
-        # Prepared V5 history already indexes every processed identity. Do not
+        # Prepared v5o history already indexes every processed identity. Do not
         # rescan all reviews when refreshing a context after a Live transition.
         history_ids = (
             review_data.row_build_context.previous_by_card
@@ -175,9 +175,9 @@ class V5oInputContext:
         card_id = _card_id(row["card_id"])
         card = self.cards.get(card_id)
         if card is None:
-            raise ValueError(f"V5o answer card {card_id} is outside the replay catalog")
+            raise ValueError(f"v5o answer card {card_id} is outside the replay catalog")
         # Source ordinals and first-learning flags are owned by history preparation,
-        # never inferred from an already filtered V1-shaped row here.
+        # never inferred from an already filtered v1-shaped row here.
         finish = exact_i64(row.get("review_finish_ms", row["review_id"]), "review_finish_ms")
         duration = exact_i64(
             row["duration_ms"] if "duration_ms" in row else row["taken_millis"], "duration_ms"
@@ -217,7 +217,7 @@ class V5oInputContext:
         day_offset_origin: int = 0,
     ) -> dict[str, int]:
         if last_review is None:
-            raise ValueError("V5o cannot query a card before its first retained answer")
+            raise ValueError("v5o cannot query a card before its first retained answer")
         return self.prediction_row(
             {"card_id": card.card_id, "target_timestamp_ms": target_timestamp_ms}
         )
@@ -246,7 +246,7 @@ def v5o_process_input_columns(
                 _card_id(card_id)
             card = context.cards.get(card_id)
             if card is None:
-                raise ValueError(f"V5o answer card {card_id} is outside the replay catalog")
+                raise ValueError(f"v5o answer card {card_id} is outside the replay catalog")
             if rating not in {1, 2, 3, 4}:
                 raise ValueError("rating must be an integer from 1 through 4")
             if duration < 0:

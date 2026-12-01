@@ -755,6 +755,22 @@ def create_filtered_deck_from_card_ids_with_changes(
     return result
 
 
+def filtered_deck_card_ids(col, deck_id: int) -> list[int]:
+    return find_cards(col, f"did:{int(deck_id)}")
+
+
+def rename_deck_in_last_undo_step(col, deck_id: int, name: str):
+    """Rename a deck as part of the latest undo step and return the merged changes.
+
+    Used right after building a filtered deck, so one Undo still removes the
+    deck and its rename together.
+    """
+
+    undo_step = int(col.undo_status().last_step)
+    col.decks.rename(int(deck_id), name)
+    return col.merge_undo_entries(undo_step)
+
+
 def ensure_no_deck_name_collision(
     col,
     *,
