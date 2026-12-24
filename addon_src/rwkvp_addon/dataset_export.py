@@ -11,7 +11,10 @@ from .compact_review_data import (
     concatenate_revlog_rows,
     set_first_raw_day_offset,
 )
-from .model_generation import model_generation_uses_v2o, model_generation_uses_v5o
+from .model_generation import (
+    history_generation_for_model_generation,
+    model_generation_uses_raw_collection,
+)
 from .prediction_cache import PredictionTailSnapshot
 from .profile_store import ProfileStore
 from .review_rows import (
@@ -146,10 +149,11 @@ def load_review_data_directly(
     cards = _cards_from_db(col)
     decks = _decks_from_collection(col)
     cards = _cards_with_preset_ids(cards, decks)
-    if model_generation_uses_v2o(model_generation):
+    if model_generation_uses_raw_collection(model_generation):
         from .v2o_history import build_v2o_review_data
 
-        # Same deleted-card filter as v1 (v2o goal D22).
+        # Same deleted-card filter as v1 (v2o goal D22). v3o reads the same rows
+        # (v3o goal D21).
         return build_v2o_review_data(
             _revlogs_from_db(col, exclude_deleted_card_revlogs=exclude_deleted_card_revlogs),
             cards, decks, next_day_at,
@@ -160,15 +164,6 @@ def load_review_data_directly(
         col,
         exclude_deleted_card_revlogs=exclude_deleted_card_revlogs,
     )
-    if model_generation_uses_v5o(model_generation):
-        from .v5o_history import build_v5o_review_data
-
-        return build_v5o_review_data(
-            revlog_entries, cards, decks, next_day_at,
-            exclude_deleted_card_revlogs=exclude_deleted_card_revlogs,
-            filtered_review_normalization_policy=normalization_policy,
-            input_is_chronological=True,
-        )
     history = build_compact_review_history(
         revlog_entries,
         cards,
@@ -219,13 +214,6 @@ def load_incremental_review_data_directly(
         exclude_deleted_card_revlogs=exclude_deleted_card_revlogs,
     )
     context = _incremental_context_from_base(base, next_day_at=next_day_at)
-    if base.history_generation == "v5o":
-        from .v5o_history import build_v5o_review_data
-
-        return build_v5o_review_data(
-            tail_revlog_entries, cards, decks, next_day_at, base=base, context=context,
-            exclude_deleted_card_revlogs=exclude_deleted_card_revlogs,
-        )
     trim = _incremental_learning_sequence_trim_or_raise(
         tail_revlog_entries,
         context,
@@ -343,20 +331,6 @@ def load_incremental_review_data_for_card_directly(
             revlog_rows=review_data.revlogs[len(base.revlogs):],
             context=review_data.row_build_context,
         )
-    if base.history_generation == "v5o":
-        from .v5o_history import build_v5o_review_data
-
-        review_data = build_v5o_review_data(
-            tail_revlog_entries, cards, decks, next_day_at,
-            base=base, context=resolved_context,
-            exclude_deleted_card_revlogs=exclude_deleted_card_revlogs,
-        )
-        return IncrementalCardReviewDataLoad(
-            review_data=review_data,
-            review_rows=review_data.rows[len(base.rows):],
-            revlog_rows=review_data.revlogs[len(base.revlogs):],
-            context=review_data.row_build_context,
-        )
     trim = _incremental_learning_sequence_trim_or_raise(
         tail_revlog_entries,
         resolved_context,
@@ -429,8 +403,8 @@ def load_review_data_for_checkpoint(
     generation = manager_generation if model_generation is None else model_generation
     history_kwargs = _generation_history_kwargs(generation)
     # Disposable setup/speed builders may use a generation different from the
-    # saved checkpoint. Each generation prepares its own rows: v1, v2o and v5o
-    # histories never borrow one another's cache or prepared prefix.
+    # saved checkpoint. Each generation prepares its own rows: v1 and v2o
+    # histories (v3o reads v2o's) never borrow one another's cache or prepared prefix.
     if history_kwargs != _generation_history_kwargs(manager_generation):
         force_export = True
         allow_persisted_tail_context = False
@@ -515,7 +489,7 @@ def load_review_data_for_checkpoint(
                     ),
                 )
         # The old persisted context describes v1 learning-sequence trimming and
-        # omits v5o provenance/catalog identity. Full v5o loads remain authoritative.
+        # omits v2o/v3o catalog identity. Their full loads remain authoritative.
         if allow_persisted_tail_context and collection_revision is not None and not history_kwargs:
             persisted = _load_review_data_from_persisted_tail_context(
                 col,
@@ -580,9 +554,9 @@ def load_review_data_from_collection(
 
 
 def _generation_history_kwargs(generation: object) -> dict[str, str]:
-    if model_generation_uses_v2o(generation):
-        return {"model_generation": "v2o"}
-    return {"model_generation": "v5o"} if model_generation_uses_v5o(generation) else {}
+    if model_generation_uses_raw_collection(generation):
+        return {"model_generation": history_generation_for_model_generation(generation)}
+    return {}
 
 
 def _stable_collection_revision(
@@ -1033,7 +1007,6 @@ def _cards_from_db(col) -> dict[int, CardInfo]:
             note_id=int(note_id) if int(note_id) else None,
             deck_id=int(deck_id) if int(deck_id) else None,
             preset_id=None,
-            card_creation_ms=int(card_id),
         )
         for card_id, note_id, deck_id in rows
     }
@@ -1064,7 +1037,6 @@ def load_card_info_for_card_directly(
         note_id=int(note_id) if int(note_id) else None,
         deck_id=normalized_deck_id,
         preset_id=deck.preset_id if deck else None,
-        card_creation_ms=int(resolved_card_id),
     )
 
 
@@ -1082,7 +1054,6 @@ def _cards_with_preset_ids(
                 if card.deck_id is not None and card.deck_id in decks
                 else None
             ),
-            card_creation_ms=card.card_creation_ms,
         )
         for card_id, card in cards.items()
     }

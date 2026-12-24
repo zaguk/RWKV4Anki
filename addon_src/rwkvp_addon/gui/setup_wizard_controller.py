@@ -49,10 +49,11 @@ from ..model_generation import (
     FRESH_INSTALL_MODEL_GENERATION,
     MODEL_GENERATIONS,
     V1_MODEL_GENERATION,
-    generations_offered_for_comparison,
-    model_generation_choice_label,
+    history_generation_for_model_generation,
     model_generation_label,
     model_generation_supports_curves,
+    model_generation_uses_exact_timestamps,
+    model_generation_uses_raw_collection,
     normalize_model_generation,
 )
 from ..model_storage import default_model_id_for_generation
@@ -81,6 +82,7 @@ from ..rwkv_performance_modes import (
     DEFAULT_PREDICTION_MODE,
     PREDICT_MANY_FAST_MODE,
     PROCESS_MANY_FAST_MODE,
+    predict_many_uses_gpu,
     prediction_mode_label,
     prediction_mode_math,
     process_many_uses_gpu,
@@ -285,11 +287,17 @@ class SetupWizardController:
         process_gpu_available: bool,
         model_ids: Sequence[str] = (),
         model_ids_by_generation: Mapping[str, Sequence[str]] | None = None,
+        gpu_by_generation: Mapping[str, tuple[bool, bool]] | None = None,
     ) -> None:
         self.dialog = dialog
         self._mw = mw
-        self.predict_gpu_available = bool(predict_gpu_available)
-        self.process_gpu_available = bool(process_gpu_available)
+        self._machine_gpu = (bool(predict_gpu_available), bool(process_gpu_available))
+        # Each generation's own answer, (predict, process); a generation left
+        # out has the machine's (v3o goal D12).
+        self._gpu_by_generation = {
+            str(generation): (bool(predict), bool(process))
+            for generation, (predict, process) in (gpu_by_generation or {}).items()
+        }
         self._fallback_model_ids = tuple(
             dict.fromkeys(str(model_id) for model_id in model_ids)
         )
@@ -319,6 +327,28 @@ class SetupWizardController:
         return self.session is not None
 
     @property
+    def predict_gpu_available(self) -> bool:
+        """Whether the generation being set up can predict on this GPU (D12)."""
+
+        return self._generation_gpu()[0]
+
+    @property
+    def process_gpu_available(self) -> bool:
+        """Whether the generation being set up can build state on this GPU (D12)."""
+
+        return self._generation_gpu()[1]
+
+    def _generation_gpu(self) -> tuple[bool, bool]:
+        config = (
+            self.session.working_config
+            if self.session is not None
+            else getattr(self.dialog, "_draft", {})
+        )
+        return self._gpu_by_generation.get(
+            configured_model_generation(config), self._machine_gpu,
+        )
+
+    @property
     def running(self) -> bool:
         return self._reporter is not None
 
@@ -334,29 +364,17 @@ class SetupWizardController:
 
     @property
     def generation_model_ids(self) -> dict[str, tuple[str, ...]]:
-        """The generations Setup offers, compares and can select.
+        """The generations Setup offers, compares and can select."""
 
-        A deprecated generation is among them only for someone who was using it
-        when Setup opened, so Setup never moves anyone else onto it.
-        """
-
-        config = (
-            self.session.entry_config
-            if self.session is not None
-            else getattr(self.dialog, "_draft", {})
-        )
-        offered = generations_offered_for_comparison(
-            MODEL_GENERATIONS, in_use=(configured_model_generation(config),)
-        )
         return {
             generation: model_ids
-            for generation in offered
+            for generation in MODEL_GENERATIONS
             if (model_ids := self._model_ids_for_generation(generation))
         }
 
     def _offered_generations_text(self) -> str:
-        """The offered generations as running text: "v1 and v2o", "v1, v2o and v5o (deprecated)"."""
-        labels = [model_generation_choice_label(g) for g in self.generation_model_ids]
+        """The offered generations as running text: "v1 and v2o", "v1, v2o and v3o"."""
+        labels = [model_generation_label(g) for g in self.generation_model_ids]
         if len(labels) < 2:
             return "".join(labels)
         return f"{', '.join(labels[:-1])} and {labels[-1]}"
@@ -407,9 +425,34 @@ class SetupWizardController:
                 immediate_enabled=self._effective_immediate_choice(),
                 curves_enabled=False,
             )
+        self._fit_modes_to_generation()
+
+    def _fit_modes_to_generation(self) -> None:
+        """Keep a GPU mode only if the generation now selected can run it here.
+
+        Performance tuning times the recommended generation; the accuracy
+        comparison may then select one whose own GPU answer is narrower (v3o
+        goal D12). Its mode becomes CPU Fast, as Settings would save it.
+        """
+
+        config = self._require_session().working_config
+        if (
+            predict_many_uses_gpu(config.get(PREDICT_MANY_MODE_CONFIG_KEY))
+            and not self.predict_gpu_available
+        ):
+            config[PREDICT_MANY_MODE_CONFIG_KEY] = PREDICT_MANY_FAST_MODE
+        if (
+            process_many_uses_gpu(config.get(PROCESS_MANY_MODE_CONFIG_KEY))
+            and not self.process_gpu_available
+        ):
+            config[PROCESS_MANY_MODE_CONFIG_KEY] = PROCESS_MANY_FAST_MODE
 
     def _recommended_generation(self) -> str:
-        """v2o for Immediate predictions when bundled (D2), otherwise v1."""
+        """What new installations start on, when bundled; otherwise v1.
+
+        Setup uses it for Immediate predictions, times it, and prefers it when an
+        accuracy comparison ends in a tie.
+        """
         generations = self.generation_model_ids
         if FRESH_INSTALL_MODEL_GENERATION in generations:
             return FRESH_INSTALL_MODEL_GENERATION
@@ -434,6 +477,7 @@ class SetupWizardController:
             immediate_enabled=self._effective_immediate_choice(),
             curves_enabled=self._effective_curve_choice(),
         )
+        self._fit_modes_to_generation()
 
     def _effective_immediate_choice(self) -> bool:
         session = self._require_session()
@@ -740,8 +784,8 @@ class SetupWizardController:
         session = self._require_session()
         session.immediate_enabled = bool(enabled)
         if enabled:
-            # Immediate-only setup starts on the recommended generation (v2o when
-            # bundled, v2o goal D2); the accuracy comparison can select another.
+            # Immediate-only setup starts on the recommended generation; the accuracy
+            # comparison can select another.
             session.curves_enabled = None
             self._select_model_generation(
                 self._recommended_generation(),
@@ -1611,8 +1655,8 @@ class SetupWizardController:
             "Compare state calculation time, checkpoint and tensor sizes, Immediate "
             "LogLoss and RMSE(bins) for all eligible reviews and the most recent 25%, "
             "and warmed predict_many() speed.</p>"
-            '<p class="setup-copy">FP16 halves card/note tensor storage, not total '
-            "memory or checkpoint size. Rounding can slightly change predictions and "
+            '<p class="setup-copy">FP16 storage makes checkpoints about half the size and '
+            "uses less RAM. Rounding can slightly change predictions and "
             "accuracy. GPU prediction math is held at FP32 for both builds to isolate "
             "storage precision; your Prediction Mode is not changed.</p>"
             '<div class="setup-callout warning">This can take substantial time, RAM '
@@ -1885,7 +1929,7 @@ class SetupWizardController:
             else "without deleted-card history"
         )
         candidates = ", ".join(
-            f"{model_generation_choice_label(generation)} "
+            f"{model_generation_label(generation)} "
             f"({self._default_model_id_for_generation(generation)})"
             for generation in self.generation_model_ids
         )
@@ -1893,14 +1937,13 @@ class SetupWizardController:
             "Setup will compare the default bundled model from each RWKV generation on a "
             "common current-card scoring set, using the selected deleted-card history setting."
         )
-        if "v5o" in self.generation_model_ids:
-            comparison_copy += " v5o preserves unscored initial answers."
+        preferred = model_generation_label(self._recommended_generation())
         body = (
             f'<p class="setup-copy">{glossary.render(comparison_copy)}</p>'
             f'<p class="setup-copy">Candidates: <strong>{html.escape(candidates)}</strong>, '
             f"{html.escape(history_policy)}. Each runtime is released before "
             "the next generation is tested.</p>"
-            f'<p class="setup-copy">{glossary.render("The generation with the lowest LogLoss shown to four decimal places wins. RMSE(bins) breaks a LogLoss tie; if both scores tie, Setup prefers v1. Lower scores are better.")}</p>'
+            f'<p class="setup-copy">{glossary.render(f"The generation with the lowest LogLoss shown to four decimal places wins. RMSE(bins) breaks a LogLoss tie; if both scores tie, Setup prefers {preferred}. Lower scores are better.")}</p>'
             + self._generation_retention_notice()
         )
         self._show(
@@ -1910,7 +1953,7 @@ class SetupWizardController:
             self._buttons(
                 *(
                     (
-                        f"Use {model_generation_choice_label(g)}",
+                        f"Use {model_generation_label(g)}",
                         f"choose-generation-{g}",
                         "secondary",
                     )
@@ -1957,10 +2000,7 @@ class SetupWizardController:
                 current_review_count=current_review_count,
                 process_many_mode=self._selected_process_mode(),
                 state_precision=state_precision(session.working_config),
-                v5o_review_data=self._collect_v5_comparison_data(
-                    col, store, include_deleted_reviews=include_deleted,
-                ),
-                # One history policy: the loader applies it, as for v5o.
+                # One history policy: the loader applies it.
                 v2o_review_data=self._collect_v2o_comparison_data(
                     col, store, include_deleted_reviews=include_deleted,
                 ),
@@ -2140,10 +2180,11 @@ class SetupWizardController:
             col,
             store,
             exclude_deleted_card_revlogs=False,
-            # v5o and v2o prepare their own history contracts (v2o: every raw row).
+            # v2o and v3o prepare their own history contract (every raw row;
+            # v3o reads v2o's, v3o goal D21).
             **(
-                {"model_generation": model_generation}
-                if model_generation in {"v5o", "v2o"} else {}
+                {"model_generation": history_generation_for_model_generation(model_generation)}
+                if model_generation_uses_exact_timestamps(model_generation) else {}
             ),
         )
         current_rows, adjustment = current_review_rows_from_included_history(
@@ -2244,10 +2285,11 @@ class SetupWizardController:
         combination_count = sum(
             len(model_ids) * 2 for model_ids in self.generation_model_ids.values()
         )
+        preferred = model_generation_label(self._recommended_generation())
         body = (
             f'<p class="setup-copy">Setup will build and score all {combination_count:,} '
             f"{glossary.render('valid combinations of RWKV generation, its bundled RWKV models, and the setting for deleted-card history. Models are tested only with the generation they belong to. Each runtime is released before the next combination is tested.')}</p>"
-            f'<p class="setup-copy">{glossary.render("The lowest LogLoss shown to four decimal places wins. RMSE(bins) breaks a LogLoss tie; if both metrics tie, the smaller expected checkpoint wins. If every value still ties, Setup prefers v1’s default model without deleted-card history.")}</p>'
+            f'<p class="setup-copy">{glossary.render(f"The lowest LogLoss shown to four decimal places wins. RMSE(bins) breaks a LogLoss tie; if both metrics tie, the smaller expected checkpoint wins. If every value still ties, Setup prefers {preferred}’s default model without deleted-card history.")}</p>'
             + self._generation_retention_notice()
         )
         self._show(
@@ -2295,9 +2337,6 @@ class SetupWizardController:
                 process_many_mode=self._selected_process_mode(),
                 state_precision=state_precision(session.working_config),
                 without_deleted_day_offset_adjustment=adjustment,
-                v5o_review_data=self._collect_v5_comparison_data(
-                    col, store, include_deleted_reviews=True,
-                ),
                 v2o_review_data=self._collect_v2o_comparison_data(
                     col, store, include_deleted_reviews=True,
                 ),
@@ -3398,23 +3437,24 @@ class SetupWizardController:
 
     def _history_generation_kwargs(self) -> dict[str, str]:
         generation = configured_model_generation(self._require_session().working_config)
-        return {"model_generation": generation} if generation in {"v5o", "v2o"} else {}
+        return (
+            {"model_generation": history_generation_for_model_generation(generation)}
+            if model_generation_uses_exact_timestamps(generation)
+            else {}
+        )
 
     def _collect_v2o_comparison_data(self, col, store, *, include_deleted_reviews: bool):
-        """v2o history loaded under one history policy, as the v5o one is."""
-        if "v2o" not in self.generation_model_ids:
+        """v2o history loaded under one history policy.
+
+        v3o reads the same history (v3o goal D21).
+        """
+        if not any(
+            model_generation_uses_raw_collection(g) for g in self.generation_model_ids
+        ):
             return None
         return load_review_data_from_collection(
             col, store, exclude_deleted_card_revlogs=not include_deleted_reviews,
             model_generation="v2o",
-        )
-
-    def _collect_v5_comparison_data(self, col, store, *, include_deleted_reviews: bool):
-        if "v5o" not in self.generation_model_ids:
-            return None
-        return load_review_data_from_collection(
-            col, store, exclude_deleted_card_revlogs=not include_deleted_reviews,
-            model_generation="v5o",
         )
 
     def _rwkv_busy(self) -> bool:

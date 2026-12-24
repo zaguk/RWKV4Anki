@@ -8,7 +8,6 @@ from typing import Any
 
 from .addon_config import (
     ACTIVE_REVIEW_PROTOTYPE_CONFIG_KEY,
-    ADAPTIVE_DESIRED_RETENTION_CONFIG_KEY,
     CALCULATE_FORGETTING_CURVES_CONFIG_KEY,
     CARD_INFO_FORGETTING_CURVE_GRAPH_CONFIG_KEY,
     CARD_INFO_INTERVALS_CONFIG_KEY,
@@ -31,10 +30,7 @@ from .config_options import (
     restart_required_option_labels,
 )
 from .metrics import MetricResult
-from .model_generation import (
-    model_generation_choice_label,
-    model_generation_supports_curves,
-)
+from .model_generation import model_generation_label, model_generation_supports_curves
 from .rwkv_performance_modes import PREDICT_MANY_FAST_MODE, prediction_mode_label
 
 # Accuracy-tuning decisions use exactly the precision shown to the user.  This
@@ -106,7 +102,7 @@ def apply_setup_feature_choices(
     curve-dependent features are disabled when curves are disabled, rather than
     merely becoming temporarily ineffective and unexpectedly reappearing later.
     Behavior Lab remains independent of the curve switch on v1, but is cleared
-    for v5o until its simulation inputs and outputs support that generation.
+    for the other generations until its simulation inputs and outputs support them.
     """
 
     updated = deepcopy(dict(config))
@@ -122,7 +118,6 @@ def apply_setup_feature_choices(
     updated[CARD_INFO_FORGETTING_CURVE_GRAPH_CONFIG_KEY] = curves
 
     if not curves:
-        updated[ADAPTIVE_DESIRED_RETENTION_CONFIG_KEY] = False
         updated[CURVE_RESCHEDULING_CONFIG_KEY] = False
         updated[EXPERIMENTAL_SHORT_TERM_RESCHEDULING_CONFIG_KEY] = False
     if not supports_curves:
@@ -550,7 +545,7 @@ def _display_option_value(option: ConfigOption, value: object) -> str:
         return str(display_value or "")
     choice = str(display_value or "")
     if option.key_path == (MODEL_GENERATION_CONFIG_KEY,):
-        return model_generation_choice_label(choice)
+        return model_generation_label(choice)
     if option.key_path == (PREDICT_MANY_MODE_CONFIG_KEY,):
         return prediction_mode_label(choice)
     return "GPU" if choice.casefold() == "gpu" else choice.replace("_", " ").title()

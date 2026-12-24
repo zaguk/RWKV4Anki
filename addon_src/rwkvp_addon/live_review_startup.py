@@ -3,11 +3,6 @@ from __future__ import annotations
 import time
 from dataclasses import replace
 
-from .adaptive_retention import (
-    AdaptiveRetentionSettings,
-    adaptive_retention_card_data_for_card_ids,
-)
-from .anki_api import fsrs_difficulties_for_card_ids
 from .dataset_export import (
     load_review_data_for_checkpoint,
     open_checkpoint_runtime_from_load,
@@ -15,12 +10,10 @@ from .dataset_export import (
 from .live_review_candidates import (
     LiveReviewCandidateBootstrap,
     build_live_review_candidate_bootstrap,
-    live_review_candidates_with_adaptive_retention,
     predict_live_review_candidates,
 )
 from .review_rows import checkpoint_scope_cards_for_card_ids
 from .rwkv_processing import predict_many_batched
-from .vendor_bootstrap import require_rwkv_interval
 
 
 def prepare_live_review_candidates_for_deck(
@@ -34,7 +27,6 @@ def prepare_live_review_candidates_for_deck(
     retentions=None,
     same_day_only: bool = False,
     extra_search: str | None = None,
-    adaptive_retention_settings: AdaptiveRetentionSettings | None = None,
     defer_initial_prediction: bool = False,
 ) -> LiveReviewCandidateBootstrap:
     progress.update(0, 1, "Finding RWKV Live Session candidates...")
@@ -67,12 +59,7 @@ def prepare_live_review_candidates_for_deck(
         ),
     )
     try:
-        candidates = _with_adaptive_retention_data(
-            col,
-            manager=manager,
-            candidates=bootstrap.candidates,
-            adaptive_retention_settings=adaptive_retention_settings,
-        )
+        candidates = bootstrap.candidates
         initial_prediction_deferred = bool(defer_initial_prediction)
         if not initial_prediction_deferred:
             prediction_time = (
@@ -120,7 +107,6 @@ def refresh_live_review_candidates_for_deck(
     retentions=None,
     same_day_only: bool = False,
     extra_search: str | None = None,
-    adaptive_retention_settings: AdaptiveRetentionSettings | None = None,
     defer_prediction: bool = False,
 ) -> LiveReviewCandidateBootstrap:
     runtime = manager if runtime is None else runtime
@@ -140,12 +126,7 @@ def refresh_live_review_candidates_for_deck(
             initial_prediction_deferred=bool(defer_prediction),
         )
 
-    candidates = _with_adaptive_retention_data(
-        col,
-        manager=manager,
-        candidates=bootstrap.candidates,
-        adaptive_retention_settings=adaptive_retention_settings,
-    )
+    candidates = bootstrap.candidates
     if not defer_prediction:
         prediction_time = (
             time.time()
@@ -173,31 +154,4 @@ def refresh_live_review_candidates_for_deck(
         candidates=candidates,
         review_data=review_data,
         initial_prediction_deferred=bool(defer_prediction),
-    )
-
-
-def _with_adaptive_retention_data(
-    col,
-    *,
-    manager,
-    candidates,
-    adaptive_retention_settings: AdaptiveRetentionSettings | None,
-):
-    if adaptive_retention_settings is None or not adaptive_retention_settings.enabled:
-        return tuple(candidates)
-    if not bool(getattr(manager, "calculate_curves", True)):
-        return tuple(candidates)
-    card_ids = tuple(int(candidate.card_id) for candidate in candidates)
-    if not card_ids:
-        return tuple(candidates)
-    adaptive_data = adaptive_retention_card_data_for_card_ids(
-        card_ids,
-        latest_curves_by_card=manager.latest_curves_for_cards(card_ids),
-        fsrs_difficulties_by_card=fsrs_difficulties_for_card_ids(col, card_ids),
-        interval_for_curve=require_rwkv_interval(),
-    )
-    return live_review_candidates_with_adaptive_retention(
-        candidates,
-        adaptive_retention_by_card=adaptive_data,
-        adaptive_retention_settings=adaptive_retention_settings,
     )

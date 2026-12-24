@@ -116,7 +116,13 @@ def state_precision_comparison_payload(
             "99% means 1% better; 101% means 1% worse. Lower is better for every "
             "percentage, including query time. Green: ≤100%; yellow: >100% and "
             "<100.1%; red: ≥100.1%. Review counts remain raw counts.",
-            "FP16 halves the card/note tensors, not total memory or checkpoint size. "
+            (
+                "FP16 storage halves the card/note tensors and the creation-block tensors. "
+                if any(m.block_state_bytes for m in result.measurements)
+                else "FP16 storage halves the card/note tensors. "
+            )
+            + "They are nearly all of a checkpoint, so its file is about half the size, "
+            "and it uses less RAM. "
             "Shared state and calculations remain FP32. Reduced precision can change "
             "forecasts; speed benefits depend on hardware and workload.",
             "Both states process identical complete chronological history. Immediate "

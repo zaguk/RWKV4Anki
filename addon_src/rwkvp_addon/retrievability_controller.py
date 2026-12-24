@@ -9,11 +9,13 @@ from .retrievability import (
     CardPrediction,
     RetrievabilitySummary,
     card_id_search,
+    card_ids_below_desired_retention,
     card_ids_for_retrievability_bin,
     filter_predictions,
     prediction_time_is_allowed,
     summarize_retrievability,
 )
+from .retrievability_graph import OPEN_BELOW_DESIRED_ACTION
 from .retrievability_html import render_retrievability_dialog_html
 from .rwkv_modes import RetrievabilityMode
 from .web_dialog_bridge import BridgePayloadError, WebDialogCommand
@@ -31,6 +33,7 @@ class RetrievabilityController(BaseWebDialogController):
         {
             CALCULATE_ACTION,
             OPEN_BUCKET_ACTION,
+            OPEN_BELOW_DESIRED_ACTION,
             TOGGLE_PREDICTION_EDITOR_ACTION,
         }
     )
@@ -122,6 +125,8 @@ class RetrievabilityController(BaseWebDialogController):
         summary = self.summary
         average = "n/a" if summary.average is None else f"{summary.average:.4f}"
         text = f"Cards: {summary.count}    Average R: {average}"
+        if summary.desired_known_count:
+            text += f"    Below DR: {summary.below_desired_count}"
         if summary.skipped_count:
             text += f"    Skipped non-finite: {summary.skipped_count}"
             if self.invalid_log_path:
@@ -221,6 +226,23 @@ class RetrievabilityController(BaseWebDialogController):
                 self.analysis_state.set_error(
                     "No cards in this retrievability bucket."
                 )
+                self._request_rerender()
+                return {"updated": False}
+            self.analysis_state.clear_error()
+            self._on_open_bucket_requested(search)
+            return {"updated": True}
+
+        if command.action == OPEN_BELOW_DESIRED_ACTION:
+            _require_payload_keys(
+                command.payload,
+                expected=set(),
+                label="Below DR",
+            )
+            search = card_id_search(
+                card_ids_below_desired_retention(self.displayed_predictions)
+            )
+            if not search:
+                self.analysis_state.set_error("No cards are below their desired retention.")
                 self._request_rerender()
                 return {"updated": False}
             self.analysis_state.clear_error()

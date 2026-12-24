@@ -12,6 +12,10 @@ the evaluation cache come from RWKV-SRS's qualification hook
 ``backends._v2o.rebuild_collection(_return_predictions=True)`` (v2o goal D18).
 Its predictions arrive in model-row order and are aligned here with a Python
 mirror of the snapshot rule; any count mismatch fails closed.
+
+v3o runs on this path unchanged: it reads the same raw rows and catalog, and
+RWKV-SRS derives its creation blocks from the cards table itself (v3o goal D6,
+D9).
 """
 
 from __future__ import annotations
@@ -20,6 +24,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from .prediction_cache import PredictionRecordSet
+from .raw_collection import is_raw_collection_model_version
 from .v2o_inputs import (
     ANKI_REVLOG_KIND_LEARNING,
     V2oCatalogDelta,
@@ -80,10 +85,10 @@ def rebuild_v2o_collection(
     mode: str | None = None,
     num_threads: int | None = None,
 ) -> PredictionRecordSet:
-    """Replace all v2o state with a snapshot replay; return aligned predictions."""
+    """Replace all v2o/v3o state with a snapshot replay; return aligned predictions."""
 
-    if str(getattr(runtime, "model_version", "")) != V2O_MODEL_VERSION:
-        raise ValueError("rebuild_collection requires a v2o runtime.")
+    if not is_raw_collection_model_version(str(getattr(runtime, "model_version", ""))):
+        raise ValueError("rebuild_collection requires a v2o or v3o runtime.")
     from rwkv_srs.backends import _v2o
 
     from .rwkv_processing import v2o_revlog_batch

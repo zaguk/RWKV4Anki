@@ -290,6 +290,16 @@ def run_prediction_mode_benchmark(
                 durations.append(elapsed)
                 completed += 1
                 progress.update(completed, total, label)
+            if error is None:
+                # RWKV-SRS may have moved the runtime to FP32 arithmetic while
+                # these cycles ran; such timings are not this mode's.
+                try:
+                    session.require_requested_arithmetic()
+                except CancelledError:
+                    raise
+                except Exception as exc:
+                    error = _error_text(exc)
+                    durations.clear()
         finally:
             if session is not None:
                 session.close()
@@ -434,6 +444,7 @@ def search_prediction_refresh_count(
                 )
                 durations.append(elapsed)
                 progress.check_cancelled()
+            session.require_requested_arithmetic()
             measurement = PredictionCountMeasurement(
                 card_count=normalized_count,
                 duration_seconds=max(durations),

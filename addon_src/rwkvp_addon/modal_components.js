@@ -161,6 +161,14 @@
         }
     };
 
+    // The term whose explanation shows because it has the focus or was clicked.
+    const shownGlossaryTerm = (target) => {
+        const focused = target.closest(".glossary-term");
+        return focused && !focused.classList.contains("tooltip-dismissed")
+            ? focused
+            : root.querySelector(".glossary-term.is-open");
+    };
+
     const initializeGlossaryTerms = (container = root) => {
         for (const term of glossaryTerms(container)) {
             if (term.hasAttribute("data-rwkv-glossary-bound")) {
@@ -185,11 +193,6 @@
                 if (event.key === "Enter" || event.key === " ") {
                     event.preventDefault();
                     term.click();
-                } else if (event.key === "Escape") {
-                    event.preventDefault();
-                    term.classList.remove("is-open");
-                    term.classList.add("tooltip-dismissed");
-                    term.setAttribute("aria-expanded", "false");
                 }
             });
         }
@@ -1429,7 +1432,10 @@
         if (!overlay) {
             return false;
         }
+        // Nothing left open behind it may take its Escape.
         closePopupControl();
+        closeGlossaryTerms();
+        hideTooltip();
         const originalFocus = focusBeforeOverlay || document.activeElement;
         if (activeOverlay && activeOverlay !== overlay) {
             hideOverlay(activeOverlay, { preserveStoredFocus: true, restoreFocus: false });
@@ -1462,6 +1468,8 @@
         }
         if (wasActive && options.restoreFocus !== false && focusBeforeOverlay?.isConnected) {
             focusBeforeOverlay.focus();
+            // Its help text would take the next Escape.
+            hideTooltip();
         }
         if (wasActive && options.preserveStoredFocus !== true) {
             focusBeforeOverlay = null;
@@ -1675,7 +1683,12 @@
                 control.setAttribute("data-rwkv-overlay-cancel", "");
             }
         });
-        return showOverlay(overlay);
+        const shown = showOverlay(overlay);
+        if (panel) {
+            // The focus, or an earlier message, may have scrolled it.
+            panel.scrollTop = 0;
+        }
+        return shown;
     };
 
     const hideMessage = (payload = {}) => {
@@ -1687,6 +1700,21 @@
         }
         activeMessageToken = null;
         return hideOverlay(payload.overlayId || "rwkv-message-overlay");
+    };
+
+    // The page height at which the open message needs no scrolling, 0 without one.
+    const messagePageHeight = () => {
+        const overlay = document.getElementById("rwkv-message-overlay");
+        const panel = overlay?.querySelector("[data-rwkv-message-panel]");
+        // In a page that has no width yet, every letter would take a line.
+        if (!panel || overlay.hidden || panel.clientWidth < 100) {
+            return 0;
+        }
+        const { paddingBottom, paddingTop } = window.getComputedStyle(overlay);
+        panel.style.maxHeight = "none";
+        const { height } = panel.getBoundingClientRect();
+        panel.style.maxHeight = "";
+        return Math.ceil(height + parseFloat(paddingTop) + parseFloat(paddingBottom));
     };
 
     const promptElements = (overlayId = "rwkv-prompt-overlay") => {
@@ -2157,26 +2185,45 @@
         send(control.dataset.rwkvChangeAction, payload).catch(() => {});
     });
 
+    // Anki adds its own listener once the page has loaded, so after this one. It
+    // closes the window at every Escape that reaches it.
+    const keepFromWindow = (event) => {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+    };
+
+    let escapeReleasedAt = -Infinity;
+    document.addEventListener("keyup", (event) => {
+        if (event.key === "Escape") {
+            escapeReleasedAt = event.timeStamp;
+        }
+    });
+
     document.addEventListener("keydown", (event) => {
         if (event.defaultPrevented) return;
         const rootKeyboardBlocked = Array.from(
             root.querySelectorAll("[data-rwkv-keyboard-scope]")
         ).some((scope) => !scope.hidden);
         if (event.key === "Escape") {
+            // One press closes one thing, however long the key is held. On X11, Qt
+            // reports many repeats as a release and a new press 1 or 2 ms later.
+            if (event.repeat || event.timeStamp - escapeReleasedAt < 20) {
+                keepFromWindow(event);
+                return;
+            }
             if (activePopupControl) {
-                event.preventDefault();
+                keepFromWindow(event);
                 closePopupControl({ restoreFocus: true });
                 return;
             }
             if (activeTooltipTarget) {
-                event.preventDefault();
+                keepFromWindow(event);
                 hideTooltip(activeTooltipTarget, { dismiss: true });
                 return;
             }
-            const glossaryTerm = event.target.closest(".glossary-term")
-                || root.querySelector(".glossary-term.is-open");
+            const glossaryTerm = shownGlossaryTerm(event.target);
             if (glossaryTerm) {
-                event.preventDefault();
+                keepFromWindow(event);
                 closeGlossaryTerms();
                 glossaryTerm.classList.remove("is-open");
                 glossaryTerm.classList.add("tooltip-dismissed");
@@ -2184,9 +2231,9 @@
                 return;
             }
             if (activeOverlay && !activeOverlay.hidden) {
+                keepFromWindow(event);
                 const cancel = activeOverlay.querySelector("[data-rwkv-overlay-cancel]");
                 if (cancel && !cancel.disabled) {
-                    event.preventDefault();
                     cancel.click();
                 }
                 return;
@@ -2324,6 +2371,7 @@
     });
     window.RWKVMessage = Object.freeze({
         hide: hideMessage,
+        pageHeight: messagePageHeight,
         show: showMessage,
     });
     window.RWKVPrompt = Object.freeze({

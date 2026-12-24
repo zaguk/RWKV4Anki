@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import TypeVar
 
 from .anki_api import FsrsEvaluationMode, fsrs_evaluation_review_ids_for_plans
 from .checkpoint_manager import (
@@ -49,6 +50,8 @@ from .prediction_cache import (
 from .profile_store import ProfileStore
 from .progress import CancelledError, ProgressReporter
 from .review_rows import ReviewData
+
+T = TypeVar("T")
 
 
 class ComparisonCheckpointRequired(RuntimeError):
@@ -256,6 +259,31 @@ class GenerationEvaluation:
         Search limits the cache read, while the checkpoint processes full history.
         Same-day/interval filters remain presentation choices in both graphs.
         """
+        return self.consume_prediction_rows(
+            review_load,
+            progress,
+            card_ids={int(row["card_id"]) for row in active_rows},
+            consume=lambda rows: pair_generation_calibration_rows(active_rows, rows, progress),
+            allow_build=allow_build,
+            retain=retain,
+        )
+
+    def consume_prediction_rows(
+        self,
+        review_load: ReviewDataLoad,
+        progress: ProgressReporter,
+        *,
+        card_ids: Iterable[int],
+        consume: Callable[[list[dict]], T],
+        allow_build: bool,
+        retain: bool,
+    ) -> T:
+        """Bring this generation up to date and hand ``consume`` its cached rows.
+
+        The rows are this generation's per-review predictions for ``card_ids``,
+        read from its evaluation cache and current tail. A staged build is
+        published only after ``consume`` returns.
+        """
         with (
             self._comparison_errors(),
             self._prepared_checkpoint(
@@ -271,9 +299,9 @@ class GenerationEvaluation:
                 manager,
                 progress,
                 prediction_mode=self.prediction_mode,
-                card_ids={int(row["card_id"]) for row in active_rows},
+                card_ids=card_ids,
             )
-            return pair_generation_calibration_rows(active_rows, rows, progress)
+            return consume(rows)
 
     @contextmanager
     def _prepared_checkpoint(self, review_load, progress, *, allow_build, retain):
@@ -381,9 +409,10 @@ def compare_generation_predictions(
 ) -> GenerationEvaluationResults:
     """Use the same eligible review IDs, scopes and outcomes for both models.
 
-    v5o anchors can have no prediction and each generation has its own history
-    preprocessing. Intersect finite predictions as well as time-series targets;
-    otherwise the two columns can silently score different cohorts.
+    v2o and v3o rows before a card's learn start have no prediction, and each
+    generation has its own history preprocessing. Intersect finite predictions
+    as well as time-series targets; otherwise the two columns can silently
+    score different cohorts.
     """
 
     def eligible(data, snapshot):

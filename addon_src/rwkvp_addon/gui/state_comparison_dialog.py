@@ -9,8 +9,8 @@ from ..anki_api import find_cards
 from ..dataset_export import load_review_data_from_collection
 from ..model_generation import (
     DEFAULT_MODEL_GENERATION,
-    model_generation_uses_v2o,
-    model_generation_uses_v5o,
+    history_generation_for_model_generation,
+    model_generation_uses_raw_collection,
     normalize_model_generation,
 )
 from ..runtime import manager_for_mw
@@ -345,12 +345,6 @@ def show_generations_comparison(
                 col, manager.store, exclude_deleted_card_revlogs=not include_deleted_reviews,
             )
             progress.check_cancelled()
-            v5_data = (
-                load_review_data_from_collection(
-                    col, manager.store, exclude_deleted_card_revlogs=not include_deleted_reviews,
-                    model_generation="v5o",
-                ) if "v5o" in models else None
-            )
             # This comparison has one history policy, and the v2o loader applies
             # it as v1's does (D22). Loading every row and leaving the policy to
             # the plan would copy the whole history as row views.
@@ -358,7 +352,10 @@ def show_generations_comparison(
                 load_review_data_from_collection(
                     col, manager.store, exclude_deleted_card_revlogs=not include_deleted_reviews,
                     model_generation="v2o",
-                ) if "v2o" in models else None
+                )
+                # v3o reads v2o's history (v3o goal D21).
+                if any(model_generation_uses_raw_collection(g) for g in models)
+                else None
             )
             reviewed_ids = _reviewed_card_ids(data.rows) & current_ids
             plan = generation_comparison_plan(
@@ -366,7 +363,7 @@ def show_generations_comparison(
                 model_ids_by_generation=models, current_model_generation=current_model_generation,
                 include_deleted_reviews=include_deleted_reviews,
                 current_review_count=sum(int(row["card_id"]) in current_ids for row in data.rows),
-                process_many_mode=manager.process_many_mode, v5o_review_data=v5_data,
+                process_many_mode=manager.process_many_mode,
                 v2o_review_data=v2o_data, v2o_rows_follow_policy=True,
                 state_precision=state_precision,
             )
@@ -422,11 +419,9 @@ def _input_context_for_generation(
 
 
 def _generation_history_kwargs(model_generation: str) -> dict[str, str]:
-    """v2o and v5o load their own history shapes; v1 uses the default."""
-    if model_generation_uses_v5o(model_generation):
-        return {"model_generation": "v5o"}
-    if model_generation_uses_v2o(model_generation):
-        return {"model_generation": "v2o"}
+    """v2o and v3o load their own history shape; v1 uses the default."""
+    if model_generation_uses_raw_collection(model_generation):
+        return {"model_generation": history_generation_for_model_generation(model_generation)}
     return {}
 
 

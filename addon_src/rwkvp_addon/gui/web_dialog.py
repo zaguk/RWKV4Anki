@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+import sys
 from collections.abc import Callable
 from contextlib import suppress
 from typing import Any
@@ -33,6 +35,9 @@ from .web_progress import (
 
 DIALOG_CLOSE_ACTION = "dialog-close"
 
+# The share of the screen's height that a window growing for a long message may take.
+MESSAGE_SCREEN_SHARE = 0.85
+
 
 _retained_web_dialogs: set[WebDialogHost] = set()
 
@@ -40,6 +45,20 @@ _retained_web_dialogs: set[WebDialogHost] = set()
 def _configured_popup_control_mode() -> str:
     return webview_popup_control_mode(
         addon_config_for_mw(getattr(aqt, "mw", None))
+    )
+
+
+def only_closed_a_system_list(event, web) -> bool:
+    """Whether a window's key press was the Escape for an open list of the system.
+
+    A loaded page gets every other Escape itself and closes the window where that is
+    due. Qt hands this one on to the window, which would close along with the list.
+    """
+
+    return (
+        event.key() == Qt.Key.Key_Escape
+        and not event.spontaneous()
+        and not web.page().isLoading()
     )
 
 
@@ -61,9 +80,11 @@ class WebDialogHost(QDialog):
         modality: Any | None = None,
         requires_collection: bool = False,
         close_policy: Callable[[CloseReason], bool] | None = None,
+        grows_for_messages: bool = False,
     ) -> None:
         super().__init__(parent)
         self.controller = controller
+        self._grows_for_messages = bool(grows_for_messages)
         self._cleaned_up = False
         self._delete_scheduled = False
         self._close_reason: CloseReason | None = None
@@ -168,7 +189,8 @@ class WebDialogHost(QDialog):
         actual_generation = self._bridge.advance_generation()
         if actual_generation != next_generation:
             raise RuntimeError("web dialog generation changed unexpectedly")
-        self._message_owner.document_rerendered(actual_generation)
+        if self._message_owner.document_rerendered(actual_generation):
+            self._make_room_for_message()
         return actual_generation
 
     def _render_html(self, generation: int) -> str:
@@ -203,11 +225,48 @@ class WebDialogHost(QDialog):
         on_result: Callable[[str], None],
         on_checkbox_changed: Callable[[bool], None] | None = None,
     ) -> WebMessageSession:
-        return self._message_owner.start(
+        session = self._message_owner.start(
             spec,
             on_result=on_result,
             on_checkbox_changed=on_checkbox_changed,
         )
+        self._make_room_for_message()
+        return session
+
+    def _make_room_for_message(self) -> None:
+        """Let a small window grow until the whole message shows, if the screen allows.
+
+        Only the page knows how tall the message is, so it is asked after it has shown
+        it. What still does not fit scrolls between the message's title and its buttons.
+        """
+
+        if self._grows_for_messages:
+            self.web.evalWithCallback(
+                "window.RWKVMessage ? window.RWKVMessage.pageHeight() : 0",
+                self._grow_to_page_height,
+            )
+
+    def _grow_to_page_height(self, page_height: object) -> None:
+        if self._cleaned_up or not isinstance(page_height, (int, float)):
+            return
+        missing = math.ceil(page_height * self.web.zoomFactor()) - self.web.height()
+        screen = self.screen()
+        if missing <= 0 or screen is None:
+            return
+        room = screen.availableGeometry()
+        frame = self.frameGeometry()
+        top, height = grown_window(
+            top=frame.top(),
+            height=frame.height(),
+            missing=missing,
+            screen_top=room.top(),
+            screen_height=room.height(),
+            # macOS hangs a window-modal dialog from its parent's title bar.
+            movable=sys.platform != "darwin",
+        )
+        self.resize(self.width(), self.height() + height - frame.height())
+        if top != frame.top():
+            self.move(frame.left(), top)
 
     def show(self) -> None:
         self._retain()
@@ -251,6 +310,10 @@ class WebDialogHost(QDialog):
         if callable(accept):
             accept()
         self._complete_finish(CloseReason.TITLE_BAR, _dialog_code("Rejected", 0))
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802 - Qt override
+        if not only_closed_a_system_list(event, self.web):
+            super().keyPressEvent(event)
 
     def force_teardown(self, reason: CloseReason = CloseReason.PROFILE_TEARDOWN) -> None:
         """Close during owner/profile teardown, bypassing a critical-work policy."""
@@ -417,6 +480,32 @@ class WebDialogHost(QDialog):
                 self._cleanup(CloseReason.DESTROYED)
         finally:
             _retained_web_dialogs.discard(self)
+
+
+def grown_window(
+    *,
+    top: int,
+    height: int,
+    missing: int,
+    screen_top: int,
+    screen_height: int,
+    movable: bool,
+) -> tuple[int, int]:
+    """Top and height, title bar included, of a window that lacks ``missing`` pixels.
+
+    It grows downwards, up to ``MESSAGE_SCREEN_SHARE`` of the screen, and moves up when
+    it would leave the screen at the bottom. One that cannot move stops there instead.
+    It never shrinks.
+    """
+
+    screen_bottom = screen_top + screen_height
+    tallest = int(screen_height * MESSAGE_SCREEN_SHARE)
+    if not movable:
+        tallest = min(tallest, screen_bottom - top)
+    grown = max(height, min(height + missing, tallest))
+    if movable and grown > height:
+        top = max(screen_top, min(top, screen_bottom - grown))
+    return top, grown
 
 
 def retained_web_dialog_count() -> int:

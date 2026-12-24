@@ -299,7 +299,7 @@ def _behavior_lab_supports_current_generation() -> bool:
 def _show_v1_only_warning(parent: object) -> None:
     show_web_warning(
         "Behavior Lab currently supports RWKV v1 only. Its simulated inputs and "
-        "results need adjustments before it can support v5o.",
+        "results need adjustments before it can support v2o and v3o.",
         title="RWKV Behavior Lab",
         parent=parent,
     )

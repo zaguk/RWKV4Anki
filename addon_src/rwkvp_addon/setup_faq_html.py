@@ -1,21 +1,6 @@
 from __future__ import annotations
 
 from .modal_html import render_notice
-from .model_generation import (
-    MODEL_GENERATIONS,
-    model_generation_deprecation_notice,
-    model_generation_is_deprecated,
-)
-
-
-def _deprecated_generation_notices() -> str:
-    """The notice of every deprecated generation, in the words used elsewhere."""
-    return "\n".join(
-        render_notice(model_generation_deprecation_notice(generation) or "", tone="warning")
-        for generation in MODEL_GENERATIONS
-        if model_generation_is_deprecated(generation)
-    )
-
 
 _FAQ_SECTIONS: tuple[tuple[str, str, str], ...] = (
     (
@@ -56,6 +41,14 @@ days.</p>
 count. Reviews counts every answer, so a card you answer again later in the
 session counts again. Cards counts each card once per session, however often
 it comes back during it.</p>
+<p>With Cards selected, <strong>∞</strong> (on by default) keeps going after
+Maximum cards: no new card comes, and the session lasts until there are no
+same-day reviews available for cards reviewed this session. Untick it to end
+at Maximum cards.</p>
+<p>A search in <strong>Additional Anki search</strong> narrows which cards a
+session or filtered deck can use. <strong>☀</strong> beside it (on by default)
+also includes all cards already reviewed today, even if they don’t meet the
+filter criteria.</p>
 {
             render_notice(
                 "Recommended sort orders: Ascending Retrievability or Relative Overdueness.",
@@ -125,16 +118,24 @@ retention and enter the Live Session.</p>
     ),
     (
         "generations",
-        "What are RWKV v1 and v2o?",
+        "What are RWKV v1, v2o and v3o?",
         f"""
-<p>v1 and v2o are generations of the RWKV model: versions that read your review
-history differently and support different features. New installations start on
-v2o. An existing installation keeps the generation it was already using.</p>
+<p>v1, v2o and v3o are generations of the RWKV model: versions that read your
+review history differently and support different features. New installations
+start on v3o. An existing installation keeps the generation it was already
+using.</p>
 <ul>
-  <li><strong>v2o</strong> supports RWKV Immediate, including Live Sessions. It
+  <li><strong>v3o</strong> supports RWKV Immediate, including Live Sessions. It
   cannot predict a card until that card has a learning review. A card imported
-  together with its scheduling, for example, may have none; v2o then leaves it
-  out of Live Sessions.</li>
+  together with its scheduling, for example, may have none; v3o then leaves it
+  out of Live Sessions. v3o also keeps a memory for each creation block: a
+  group of up to 25 cards created in one sitting. Deleting a card, even one you
+  never studied, or adding cards with earlier creation times (for example by
+  updating a shared deck) can regroup cards you have already studied. RWKV then
+  asks whether to rebuild the checkpoint. Continue Anyway keeps it: cards you
+  have already studied keep their blocks until you rebuild, and predictions may
+  be less accurate until then.</li>
+  <li><strong>v2o</strong> works like v3o, but without creation blocks.</li>
   <li><strong>v1</strong> supports RWKV Immediate, RWKV Forgetting Curve, and the
   experimental Behavior Lab.</li>
 </ul>
@@ -152,7 +153,6 @@ v2o. An existing installation keeps the generation it was already using.</p>
 generation’s state from your review history and scores them on the same
 reviews. Lower LogLoss and RMSE(bins) are better. On a large collection this
 takes a while.</p>
-{_deprecated_generation_notices()}
 """.strip(),
     ),
     (
@@ -303,8 +303,8 @@ remembered. Results closer to the diagonal line are better calibrated.</p>
 expect a less polished experience than RWKV Immediate.</p>
 {
             render_notice(
-                "Forgetting Curve needs RWKV v1. While v2o is selected, the Forgetting "
-                "Curve menus are hidden and its settings are disabled.",
+                "Forgetting Curve needs RWKV v1. While v3o or v2o is selected, the "
+                "Forgetting Curve menus are hidden and its settings are disabled.",
                 tone="info",
             )
         }
@@ -336,26 +336,6 @@ This issue has only been reported on Windows so far.</p>
                 tone="success",
             )
         }
-<h3 class="setup-faq-answer-heading">A Live Session undo may need two attempts</h3>
-<p>RWKV4Anki must reuse Anki’s filtered-deck machinery to run a Live Session
-inside the normal reviewer and continually replace its next cards. The add-on
-normally combines those filtered-deck updates with each answer’s undo entry,
-but Undo can rarely encounter one of those updates before the answer.</p>
-{
-            render_notice(
-                "If Undo appears to do nothing, leaves you on the current card, or shows a "
-                "different card instead of the previous one, simply use Undo again. The "
-                "second Undo should return to the review you intended to undo.",
-                tone="warning",
-            )
-        }
-<h3 class="setup-faq-answer-heading">A Live Session can show an imported, overdue card late</h3>
-<p>This concerns only a collection into which you imported a deck together with
-its scheduling, and only cards that were already overdue when that collection
-was created. Until such a card is reviewed once in this collection, Anki places
-it after the next card of a Live Session, so it can appear later than RWKV
-intended, sometimes only at the end of the session. Every card is still shown,
-and every answer is recorded as usual.</p>
 """.strip(),
     ),
 )

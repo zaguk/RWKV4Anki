@@ -1,6 +1,6 @@
 {
-  "model": "v2o-w1-9000e15",
-  "model_generation": "v2o",
+  "model": "v3o-acd-sym-w1-9900",
+  "model_generation": "v3o",
   "use_fp16_state": true,
   "save_checkpoint_every_reviews": 1000,
   "retain_multiple_model_generations": false,
@@ -27,7 +27,6 @@
   "minimum_review_widening_extra_percent": 2,
   "experimental_enable_active_review_prototype": true,
   "experimental_enable_behavior_lab": false,
-  "experimental_enable_adaptive_desired_retention": false,
   "experimental_enable_curve_rescheduling": false,
   "experimental_enable_short_term_rescheduling": false
 }

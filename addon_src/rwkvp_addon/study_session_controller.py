@@ -5,7 +5,6 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
-from .adaptive_retention import AdaptiveRetentionSettings
 from .anki_api import DeckRetention
 from .filtered_deck import retentions_with_desired_values
 from .review_load_policy import (
@@ -14,6 +13,7 @@ from .review_load_policy import (
     LIMIT_UNITS,
     validate_random_card_percent,
 )
+from .search_filters import filter_or_reviewed_today
 from .study_session_html import render_study_session_dialog_html
 from .web_dialog_bridge import BridgePayloadError, WebDialogCommand
 from .web_dialog_controller import BaseWebDialogController, CloseReason
@@ -23,10 +23,20 @@ CHECK_SEARCH_ACTION = "check-search"
 RESTORE_DEFAULTS_ACTION = "restore-defaults"
 TOGGLE_RETENTION_EDITOR_ACTION = "toggle-retention-editor"
 
-ADAPTIVE_RETENTION_SETTINGS_KEY = "adaptive_retention"
 LIMIT_UNIT_SETTINGS_KEY = "limit_unit"
 # The form's Reviews/Cards switch; checked means the limits count cards.
 COUNT_CARDS_FIELD = "count_cards"
+# ∞ beside the switch: past a card maximum, go on with same-day reviews of the
+# cards answered in the session. The tick is kept while the limits count
+# reviews, where it does nothing. On by default (the owner's choice,
+# 2026-12-10): only a saved untick turns it off.
+FINISH_SAME_DAY_REPEATS_FIELD = "finish_same_day_repeats"
+FINISH_SAME_DAY_REPEATS_SETTINGS_KEY = "finish_same_day_repeats"
+# ☀ beside Additional Anki search: cards already reviewed today get in even if
+# they do not match it. On by default, also for decks saved before it existed
+# (the owner's choice, 2026-12-03): only a saved untick turns it off.
+INCLUDE_REVIEWED_TODAY_FIELD = "include_reviewed_today"
+INCLUDE_REVIEWED_TODAY_SETTINGS_KEY = "include_reviewed_today"
 
 
 @dataclass(frozen=True)
@@ -63,6 +73,13 @@ class StudySessionFormSpec:
     minimum_cards_description: str = ""
     maximum_cards_label: str = ""
     maximum_cards_description: str = ""
+    # A checkbox beside the switch, usable only while it counts cards. The
+    # label may be symbols only, so the name gives assistive technology words.
+    finish_same_day_repeats_available: bool = False
+    finish_same_day_repeats_label: str = ""
+    finish_same_day_repeats_name: str = ""
+    finish_same_day_repeats_description: str = ""
+    finish_same_day_repeats_unavailable_description: str = ""
 
     def __post_init__(self) -> None:
         if self.maximum_value < 1:
@@ -71,6 +88,18 @@ class StudySessionFormSpec:
             self.minimum_cards_label.strip() and self.maximum_cards_label.strip()
         ):
             raise ValueError("a card limit needs its own minimum and maximum labels")
+        if self.finish_same_day_repeats_available and not self.limit_unit_available:
+            raise ValueError("going on past a card maximum needs the Reviews/Cards switch")
+        if self.finish_same_day_repeats_available and not all(
+            text.strip()
+            for text in (
+                self.finish_same_day_repeats_label,
+                self.finish_same_day_repeats_name,
+                self.finish_same_day_repeats_description,
+                self.finish_same_day_repeats_unavailable_description,
+            )
+        ):
+            raise ValueError("going on past a card maximum needs a label, name and help")
         if not 0 <= self.minimum_default <= self.maximum_value:
             raise ValueError("minimum_default is outside the form range")
         if not 1 <= self.maximum_default <= self.maximum_value:
@@ -91,12 +120,17 @@ class StudySessionDraft:
     override_value: str
     same_day_override_enabled: bool
     same_day_override_value: str
-    adaptive_enabled: bool = False
-    adaptive_flat: str = "0"
-    adaptive_s_multi: str = "0"
-    adaptive_d_multi: str = "0"
     random_card_percent: str = "0"
     limit_unit: str = LIMIT_UNIT_REVIEWS
+    finish_same_day_repeats: bool = False
+    include_reviewed_today: bool = True
+
+    @property
+    def candidate_filter(self) -> str:
+        """The filter to search with: the typed one, plus today's cards when ☀ is ticked."""
+
+        typed = self.search_filter.strip()
+        return filter_or_reviewed_today(typed) if self.include_reviewed_today else typed
 
 
 @dataclass(frozen=True)
@@ -106,31 +140,48 @@ class StudySessionRequest:
     maximum: int
     order_index: int
     same_day_only: bool
+    # As typed, for the saved settings; searches use candidate_filter.
     extra_search: str
-    adaptive_retention_settings: AdaptiveRetentionSettings | None
+    candidate_filter: str
     random_card_percent: float = 0.0
     limit_unit: str = LIMIT_UNIT_REVIEWS
+    # The ∞ tick as the user left it, also while the limits count reviews.
+    finish_same_day_repeats: bool = False
+    include_reviewed_today: bool = True
+    # Override Same Day DR set the Same-day DR of these retentions.
+    same_day_overridden: bool = False
+
+    @property
+    def remembered_retentions(self) -> tuple[DeckRetention, ...]:
+        """The rows whose Same-day DR the decks remember (same_day_retention.py).
+
+        None under Override Same Day DR: like Override DR, it applies only to
+        what is started (the owner's decision, 2026-12-22).
+        """
+
+        return () if self.same_day_overridden else self.retentions
+
+    @property
+    def finishes_same_day_repeats(self) -> bool:
+        """Whether the session goes on past its maximum: only a card maximum can."""
+
+        return self.finish_same_day_repeats and self.limit_unit == LIMIT_UNIT_CARDS
 
     def saved_settings(self, spec: StudySessionFormSpec) -> dict[str, Any]:
         saved: dict[str, Any] = {
             spec.maximum_storage_key: self.maximum,
             spec.minimum_storage_key: self.minimum,
             "order_index": self.order_index,
+            INCLUDE_REVIEWED_TODAY_SETTINGS_KEY: self.include_reviewed_today,
         }
         if spec.limit_unit_available:
             saved[LIMIT_UNIT_SETTINGS_KEY] = self.limit_unit
+        if spec.finish_same_day_repeats_available:
+            saved[FINISH_SAME_DAY_REPEATS_SETTINGS_KEY] = self.finish_same_day_repeats
         if self.extra_search:
             saved["search_filter"] = self.extra_search
         if spec.random_card_available:
             saved["random_card_percent"] = self.random_card_percent
-        if self.adaptive_retention_settings is not None:
-            adaptive = self.adaptive_retention_settings
-            saved[ADAPTIVE_RETENTION_SETTINGS_KEY] = {
-                "enabled": adaptive.enabled,
-                "flat": adaptive.flat,
-                "s_multi": adaptive.s_multi,
-                "d_multi": adaptive.d_multi,
-            }
         return saved
 
 
@@ -151,7 +202,6 @@ class StudySessionFormController(BaseWebDialogController):
         retentions: Sequence[DeckRetention],
         order_options: Sequence[tuple[int, str]],
         saved_settings: Mapping[str, Any] | None,
-        adaptive_available: bool,
         on_submit_requested: SubmitCallback,
         on_check_requested: CheckCallback,
         on_restore_defaults: VoidCallback,
@@ -172,7 +222,6 @@ class StudySessionFormController(BaseWebDialogController):
         self.source_name = str(source_name)
         self.retentions = tuple(retentions)
         self.order_options = _normalize_order_options(order_options)
-        self.adaptive_available = bool(adaptive_available)
         self.background_submission = bool(background_submission)
         self.is_dark = bool(is_dark)
         self.running = False
@@ -184,7 +233,6 @@ class StudySessionFormController(BaseWebDialogController):
             self.retentions,
             self.order_options,
             saved_settings,
-            adaptive_available=self.adaptive_available,
         )
 
         self.actions = frozenset(
@@ -215,7 +263,6 @@ class StudySessionFormController(BaseWebDialogController):
             retentions=self.retentions,
             order_options=self.order_options,
             draft=self.draft,
-            adaptive_available=self.adaptive_available,
             filter_count=self.filter_count,
             running=self.running,
             focus_target=self.focus_target,
@@ -290,6 +337,12 @@ class StudySessionFormController(BaseWebDialogController):
         if self.running:
             return
         self._on_restore_defaults()
+        # Each deck's Same-day DR follows its DR again: the window forgets the
+        # saved values with its other settings (same_day_retention.py).
+        self.retentions = tuple(
+            replace(retention, same_day_desired_retention=None)
+            for retention in self.retentions
+        )
         self.draft = _default_draft(
             self.spec,
             self.retentions,
@@ -331,7 +384,7 @@ class StudySessionFormController(BaseWebDialogController):
         try:
             self.filter_count = max(
                 0,
-                int(self._on_check_requested(self.draft.search_filter.strip())),
+                int(self._on_check_requested(self.draft.candidate_filter)),
             )
         except Exception as exc:
             self.filter_count = None
@@ -378,22 +431,6 @@ class StudySessionFormController(BaseWebDialogController):
                 same_day_fractions,
             )
         )
-        adaptive = None
-        if self.adaptive_available:
-            adaptive = AdaptiveRetentionSettings(
-                enabled=self.draft.adaptive_enabled,
-                flat=_bounded_float(self.draft.adaptive_flat, minimum=-10.0, maximum=10.0),
-                s_multi=_bounded_float(
-                    self.draft.adaptive_s_multi,
-                    minimum=-10.0,
-                    maximum=10.0,
-                ),
-                d_multi=_bounded_float(
-                    self.draft.adaptive_d_multi,
-                    minimum=-10.0,
-                    maximum=10.0,
-                ),
-            )
         return StudySessionRequest(
             retentions=retentions,
             minimum=minimum,
@@ -401,21 +438,29 @@ class StudySessionFormController(BaseWebDialogController):
             order_index=order_index,
             same_day_only=bool(same_day_only),
             extra_search=self.draft.search_filter.strip(),
-            adaptive_retention_settings=adaptive,
+            candidate_filter=self.draft.candidate_filter,
+            include_reviewed_today=self.draft.include_reviewed_today,
             random_card_percent=(
                 validate_random_card_percent(self.draft.random_card_percent)
                 if self.spec.random_card_available
                 else 0.0
             ),
             limit_unit=LIMIT_UNIT_CARDS if counts_cards else LIMIT_UNIT_REVIEWS,
+            finish_same_day_repeats=(
+                bool(self.draft.finish_same_day_repeats)
+                and self.spec.finish_same_day_repeats_available
+            ),
+            same_day_overridden=bool(self.draft.same_day_override_enabled),
         )
 
     def _apply_form_payload(self, payload: Mapping[str, Any]) -> None:
-        expected = _form_keys(len(self.retentions), self.adaptive_available)
+        expected = _form_keys(len(self.retentions))
         if self.spec.random_card_available:
             expected.add("random_card_percent")
         if self.spec.limit_unit_available:
             expected.add(COUNT_CARDS_FIELD)
+        if self.spec.finish_same_day_repeats_available:
+            expected.add(FINISH_SAME_DAY_REPEATS_FIELD)
         actual = set(payload)
         if actual != expected:
             missing = sorted(expected - actual)
@@ -430,9 +475,15 @@ class StudySessionFormController(BaseWebDialogController):
                 + (f": {'; '.join(details)}" if details else ".")
             )
 
-        checkbox_keys = _checkbox_keys(self.adaptive_available)
+        checkbox_keys = {
+            "override_enabled",
+            "same_day_override_enabled",
+            INCLUDE_REVIEWED_TODAY_FIELD,
+        }
         if self.spec.limit_unit_available:
             checkbox_keys.add(COUNT_CARDS_FIELD)
+        if self.spec.finish_same_day_repeats_available:
+            checkbox_keys.add(FINISH_SAME_DAY_REPEATS_FIELD)
         string_keys = expected - checkbox_keys
         for key in string_keys:
             if not isinstance(payload[key], str):
@@ -441,8 +492,12 @@ class StudySessionFormController(BaseWebDialogController):
             if not isinstance(payload[key], bool):
                 raise BridgePayloadError(f"{key} must be true or false.")
 
+        if payload[INCLUDE_REVIEWED_TODAY_FIELD] != self.draft.include_reviewed_today:
+            # The count shown belongs to the other tick; the page hides it too.
+            self.filter_count = None
         self.draft = StudySessionDraft(
             search_filter=payload["search_filter"],
+            include_reviewed_today=payload[INCLUDE_REVIEWED_TODAY_FIELD],
             minimum=payload["minimum"],
             maximum=payload["maximum"],
             order_index=payload["order_index"],
@@ -458,14 +513,17 @@ class StudySessionFormController(BaseWebDialogController):
             override_value=payload["override_value"],
             same_day_override_enabled=payload["same_day_override_enabled"],
             same_day_override_value=payload["same_day_override_value"],
-            adaptive_enabled=(payload["adaptive_enabled"] if self.adaptive_available else False),
-            adaptive_flat=(payload["adaptive_flat"] if self.adaptive_available else "0"),
-            adaptive_s_multi=(payload["adaptive_s_multi"] if self.adaptive_available else "0"),
-            adaptive_d_multi=(payload["adaptive_d_multi"] if self.adaptive_available else "0"),
             limit_unit=(
                 LIMIT_UNIT_CARDS
                 if self.spec.limit_unit_available and payload[COUNT_CARDS_FIELD]
                 else LIMIT_UNIT_REVIEWS
+            ),
+            # A disabled checkbox still sends its tick, so it survives a switch
+            # to reviews and back.
+            finish_same_day_repeats=(
+                payload[FINISH_SAME_DAY_REPEATS_FIELD]
+                if self.spec.finish_same_day_repeats_available
+                else False
             ),
         )
 
@@ -484,16 +542,9 @@ def _draft_from_saved(
     retentions: tuple[DeckRetention, ...],
     order_options: tuple[tuple[int, str], ...],
     saved_settings: Mapping[str, Any] | None,
-    *,
-    adaptive_available: bool,
 ) -> StudySessionDraft:
     draft = _default_draft(spec, retentions, order_options)
     saved = saved_settings if isinstance(saved_settings, Mapping) else {}
-    adaptive = (
-        _adaptive_from_saved(saved.get(ADAPTIVE_RETENTION_SETTINGS_KEY))
-        if adaptive_available
-        else AdaptiveRetentionSettings()
-    )
     return replace(
         draft,
         random_card_percent=_saved_random_card_percent(saved.get("random_card_percent", 0)),
@@ -502,7 +553,14 @@ def _draft_from_saved(
             if spec.limit_unit_available
             else LIMIT_UNIT_REVIEWS
         ),
+        # A deck saved before ∞ existed, or with a value that is not true or
+        # false, gets the default tick.
+        finish_same_day_repeats=(
+            spec.finish_same_day_repeats_available
+            and saved.get(FINISH_SAME_DAY_REPEATS_SETTINGS_KEY) is not False
+        ),
         search_filter=(str(saved["search_filter"]) if "search_filter" in saved else ""),
+        include_reviewed_today=saved.get(INCLUDE_REVIEWED_TODAY_SETTINGS_KEY) is not False,
         minimum=str(
             _bounded_int(
                 saved.get(spec.minimum_storage_key),
@@ -526,10 +584,6 @@ def _draft_from_saved(
                 default=spec.default_order_index,
             )
         ),
-        adaptive_enabled=adaptive.enabled,
-        adaptive_flat=_number_text(adaptive.flat),
-        adaptive_s_multi=_number_text(adaptive.s_multi),
-        adaptive_d_multi=_number_text(adaptive.d_multi),
     )
 
 
@@ -570,16 +624,7 @@ def _default_draft(
         override_value=default_desired,
         same_day_override_enabled=False,
         same_day_override_value=default_same_day,
-    )
-
-
-def _adaptive_from_saved(value: Any) -> AdaptiveRetentionSettings:
-    saved = value if isinstance(value, Mapping) else {}
-    return AdaptiveRetentionSettings(
-        enabled=bool(saved.get("enabled", False)),
-        flat=_saved_float(saved.get("flat")),
-        s_multi=_saved_float(saved.get("s_multi")),
-        d_multi=_saved_float(saved.get("d_multi")),
+        finish_same_day_repeats=spec.finish_same_day_repeats_available,
     )
 
 
@@ -602,26 +647,6 @@ def _retention_fraction(value: str) -> str:
         raise ValueError("Desired retention must be a finite percentage.")
     clamped = min(99.0, max(1.0, percentage))
     return _number_text(clamped / 100.0)
-
-
-def _saved_float(value: Any) -> float:
-    try:
-        parsed = float(value)
-    except (TypeError, ValueError):
-        return 0.0
-    if not math.isfinite(parsed):
-        return 0.0
-    return min(10.0, max(-10.0, parsed))
-
-
-def _bounded_float(value: str, *, minimum: float, maximum: float) -> float:
-    try:
-        parsed = float(value)
-    except (TypeError, ValueError) as exc:
-        raise ValueError("Adaptive DR parameters must be numbers.") from exc
-    if not math.isfinite(parsed):
-        raise ValueError("Adaptive DR parameters must be finite numbers.")
-    return min(maximum, max(minimum, parsed))
 
 
 def _bounded_int(
@@ -685,9 +710,10 @@ def _normalize_order_options(
     return normalized
 
 
-def _form_keys(retention_count: int, adaptive_available: bool) -> set[str]:
+def _form_keys(retention_count: int) -> set[str]:
     keys = {
         "search_filter",
+        INCLUDE_REVIEWED_TODAY_FIELD,
         "minimum",
         "maximum",
         "order_index",
@@ -699,22 +725,6 @@ def _form_keys(retention_count: int, adaptive_available: bool) -> set[str]:
     for index in range(retention_count):
         keys.add(f"desired_retention[{index}]")
         keys.add(f"same_day_desired_retention[{index}]")
-    if adaptive_available:
-        keys.update(
-            {
-                "adaptive_enabled",
-                "adaptive_flat",
-                "adaptive_s_multi",
-                "adaptive_d_multi",
-            }
-        )
-    return keys
-
-
-def _checkbox_keys(adaptive_available: bool) -> set[str]:
-    keys = {"override_enabled", "same_day_override_enabled"}
-    if adaptive_available:
-        keys.add("adaptive_enabled")
     return keys
 
 

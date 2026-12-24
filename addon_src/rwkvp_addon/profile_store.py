@@ -8,7 +8,7 @@ import tempfile
 from collections.abc import Iterable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, replace
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 from urllib.parse import unquote_to_bytes
 from uuid import uuid4
@@ -24,6 +24,8 @@ from .model_storage import legacy_model_generation
 from .rwkv_backend import is_checkpoint_path_for_backend, rwkv_checkpoint_suffix
 
 SCHEMA_VERSION = 1
+# A checkpoint is saved, but its manifest cannot be trusted: see manifest().
+UNUSABLE_CHECKPOINT_STATUS = "unusable"
 _SNAPSHOT_ID = re.compile(r"[0-9a-f]{32}\Z")
 
 _PROFILE_FOLDER_SAFE_BYTES = frozenset(
@@ -59,6 +61,11 @@ def profile_folder_name(profile_name: str) -> str:
     if encoded.upper() in _WINDOWS_RESERVED_NAMES:
         return "".join(f"%{byte:02X}" for byte in raw)
     return encoded
+
+
+def profile_root(profile_name: str) -> Path:
+    """The profile's data folder under user_files, whether or not it exists yet."""
+    return USER_FILES_ROOT / "profiles" / profile_folder_name(profile_name)
 
 
 def profile_name_from_folder_name(folder_name: str) -> str:
@@ -99,6 +106,17 @@ def read_json(path: Path, default: dict[str, Any] | None = None) -> dict[str, An
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def _parts_below(stored: str, folder: tuple[str, ...]) -> tuple[str, ...] | None:
+    """What follows ``folder`` in a path stored on this or another computer."""
+    # Windows rules split at both separators, so they read either system's path.
+    parts = PureWindowsPath(stored).parts
+    for start in range(len(parts) - len(folder) - 1, -1, -1):
+        if parts[start : start + len(folder)] == folder:
+            below = parts[start + len(folder) :]
+            return None if ".." in below else below
+    return None
+
+
 def _sync_directory(path: Path) -> None:
     if os.name == "nt":
         # Windows does not support opening a directory through os.open().
@@ -134,9 +152,8 @@ class ProfileStore:
 
     @classmethod
     def for_profile(cls, profile_name: str) -> ProfileStore:
-        profiles_root = USER_FILES_ROOT / "profiles"
-        root = profiles_root / profile_folder_name(profile_name)
-        _migrate_legacy_profile_root(profiles_root, profile_name, root)
+        root = profile_root(profile_name)
+        _migrate_legacy_profile_root(root.parent, profile_name, root)
         store = cls(root=root, profile_name=profile_name)
         store.ensure()
         return store
@@ -258,7 +275,7 @@ class ProfileStore:
         """
 
         try:
-            manifest = self.manifest()
+            manifest = read_json(self.manifest_path)
             if not isinstance(manifest, dict) or not manifest:
                 return None
             directory = self._checkpoint_data_directory(manifest)
@@ -308,7 +325,7 @@ class ProfileStore:
             or _is_linked_path(staged.manifest_path)
         ):
             raise ValueError("Checkpoint publication requires a managed snapshot directory")
-        manifest = staged.manifest()
+        manifest = read_json(staged.manifest_path)
         status = manifest.get("status")
         if status not in {"valid", "partial", "invalid"}:
             raise ValueError("Only complete checkpoint snapshots can be published")
@@ -361,6 +378,8 @@ class ProfileStore:
         """
         try:
             manifest = self.manifest()
+            if manifest.get("status") == UNUSABLE_CHECKPOINT_STATUS:
+                return
             if "snapshot_id" in manifest:
                 if self._snapshot_checkpoint_path(manifest) is None:
                     return
@@ -442,7 +461,59 @@ class ProfileStore:
         return self.root / "settings.json"
 
     def manifest(self) -> dict[str, Any]:
-        return read_json(self.manifest_path)
+        """The checkpoint's manifest, its paths at the profile's present location.
+
+        Manifests store absolute paths, and Anki's data folder can move: another
+        user name or computer, or a backup restored elsewhere. Only the folders
+        above the checkpoint's own may differ. A manifest that is damaged or
+        points to anything but its own files selects no checkpoint: its status
+        is ``UNUSABLE_CHECKPOINT_STATUS`` and only a rebuild helps.
+        """
+
+        try:
+            manifest = read_json(self.manifest_path)
+            if not isinstance(manifest, dict):
+                raise ValueError("The checkpoint manifest is not a JSON object")
+            manifest = self._at_present_location(manifest)
+            if "snapshot_id" in manifest:
+                self._require_own_snapshot_files(manifest)
+        except ValueError as exc:
+            return {"status": UNUSABLE_CHECKPOINT_STATUS, "unusable_reason": str(exc)}
+        return manifest
+
+    def _at_present_location(self, manifest: dict[str, Any]) -> dict[str, Any]:
+        directory = self._checkpoint_data_directory(manifest)
+        try:
+            folder = directory.relative_to(self.root).parts
+        except ValueError:
+            return manifest
+        present = dict(manifest)
+        for key, value in manifest.items():
+            if key.endswith("_path") and isinstance(value, str):
+                below = _parts_below(value, folder)
+                if below:
+                    present[key] = str(directory.joinpath(*below))
+        return present
+
+    def saved_checkpoint_model_id(self) -> str | None:
+        """The model this generation's saved checkpoint was built with, if any.
+
+        Settings selects it when the user switches back to this generation, so
+        the saved state is reused (v3o goal D27). A manifest that cannot be read,
+        or that belongs to another generation or to the retired earlier v2o,
+        names none. Reads only; never repairs or migrates.
+        """
+
+        try:
+            manifest = read_json(self.manifest_path)
+        except (OSError, ValueError):
+            return None
+        if not isinstance(manifest, dict):
+            return None
+        if _checkpoint_manifest_generation(manifest) != self.model_generation:
+            return None
+        model_id = manifest.get("model_id")
+        return model_id if isinstance(model_id, str) and model_id else None
 
     def write_manifest(self, data: dict[str, Any]) -> None:
         payload = {"schema_version": SCHEMA_VERSION, "profile_name": self.profile_name}
@@ -462,6 +533,8 @@ class ProfileStore:
                 manifest
             ) is not None else "missing"
         status = str(manifest.get("status") or "missing")
+        if status == UNUSABLE_CHECKPOINT_STATUS:
+            return status
         checkpoint = manifest.get("checkpoint_path")
         if _usable_checkpoint_path(checkpoint):
             return status
@@ -475,6 +548,8 @@ class ProfileStore:
         manifest = self.manifest()
         if "snapshot_id" in manifest:
             return self._snapshot_checkpoint_path(manifest)
+        if manifest.get("status") == UNUSABLE_CHECKPOINT_STATUS:
+            return None
         checkpoint = manifest.get("checkpoint_path")
         if _usable_checkpoint_path(checkpoint):
             return Path(checkpoint)
@@ -485,6 +560,10 @@ class ProfileStore:
         return None
 
     def _snapshot_checkpoint_path(self, manifest: dict[str, Any]) -> Path | None:
+        checkpoint = self._require_own_snapshot_files(manifest)
+        return checkpoint if checkpoint.is_file() else None
+
+    def _require_own_snapshot_files(self, manifest: dict[str, Any]) -> Path:
         directory = self._checkpoint_data_directory(manifest)
         partial = manifest.get("status") == "partial" or (
             manifest.get("status") == "invalid"
@@ -503,7 +582,7 @@ class ProfileStore:
             raise ValueError("The cache manifest points outside its selected snapshot")
         if any(_is_linked_path(path) for path in (expected, expected_cache.parent, expected_cache)):
             raise ValueError("Checkpoint snapshot files must not be symbolic links")
-        return expected if expected.is_file() else None
+        return expected
 
 
 def _usable_checkpoint_path(value: Any) -> bool:
@@ -546,9 +625,10 @@ def _checkpoint_manifest_generation(manifest: dict[str, Any]) -> str | None:
         manifest.get(V2O_MODEL_IDENTITY_MANIFEST_KEY), Mapping
     ):
         return None
-    if generation is not None:
-        return generation if generation in MODEL_GENERATIONS else None
-    return legacy_model_generation(model_id)
+    if generation is None:
+        # A removed generation's model (v5o) names no current generation.
+        generation = legacy_model_generation(model_id)
+    return generation if generation in MODEL_GENERATIONS else None
 
 
 def _migrate_legacy_checkpoint(store: ProfileStore) -> None:
@@ -561,7 +641,11 @@ def _migrate_legacy_checkpoint(store: ProfileStore) -> None:
     legacy_manifest = store.root / "checkpoint_manifest.json"
     if not legacy_manifest.exists():
         return
-    manifest = read_json(legacy_manifest)
+    try:
+        manifest = read_json(legacy_manifest)
+    except ValueError:
+        # Damaged: leave the old files alone rather than fail to open the profile.
+        return
     generation = _checkpoint_manifest_generation(manifest)
     if generation is None:
         # Preserve retired/unknown state in place. It must not become a valid

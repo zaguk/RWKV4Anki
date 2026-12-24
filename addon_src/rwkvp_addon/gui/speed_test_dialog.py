@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any
@@ -109,6 +109,13 @@ def _show_results_after_progress_cleanup(
     title: str,
     render_html: Callable[[int], str],
 ) -> None:
+    _show_dialog_after_progress_cleanup(
+        parent,
+        lambda: SpeedTestResultsDialog(parent, title=title, render_html=render_html),
+    )
+
+
+def _show_dialog_after_progress_cleanup(parent, create: Callable[[], WebDialogHost]) -> None:
     """Open results after the preceding progress presentation has been released.
 
     The shared progress adapter is asynchronous and uses no nested event loop.
@@ -118,14 +125,8 @@ def _show_results_after_progress_cleanup(
     """
 
     def show() -> None:
-        if not _result_parent_is_visible(parent):
-            return
-        dialog = SpeedTestResultsDialog(
-            parent,
-            title=title,
-            render_html=render_html,
-        )
-        dialog.open()
+        if _result_parent_is_visible(parent):
+            create().open()
 
     mw.progress.single_shot(
         _PROGRESS_CLEANUP_DELAY_MS,
@@ -150,7 +151,12 @@ def show_predict_many_speed_test(
     button,
     batch_sizes: dict[str, int | None],
     gpu_available: bool,
+    generation_gpu_available: Mapping[str, bool] | None = None,
 ) -> None:
+    """``generation_gpu_available``: each generation's own GPU answer for
+    prediction (v3o goal D12); the test offers GPU modes by the answer of the
+    generation it runs, the loaded checkpoint's, else by ``gpu_available``."""
+
     manager = manager_for_mw(mw)
     store = store_for_mw(mw)
 
@@ -236,14 +242,17 @@ def show_predict_many_speed_test(
                     input_context=input_context,
                 )
 
+            generation = _requested_model_generation(None, manager)
             return run_predict_many_speed_test(
                 rows,
                 collection_card_count=input_data.collection_card_count,
                 eligible_card_count=input_data.eligible_card_count,
                 model_id=lease.model_id,
                 modes=speed_test_modes(
-                    gpu_available=gpu_available,
-                    model_generation=_requested_model_generation(None, manager),
+                    gpu_available=(generation_gpu_available or {}).get(
+                        generation, gpu_available,
+                    ),
+                    model_generation=generation,
                 ),
                 batch_sizes=batch_sizes,
                 open_session=open_session,
@@ -277,6 +286,7 @@ def show_predict_many_speed_test(
                 button=button,
                 batch_sizes=batch_sizes,
                 gpu_available=gpu_available,
+                generation_gpu_available=generation_gpu_available,
             ),
             parent=parent,
         )

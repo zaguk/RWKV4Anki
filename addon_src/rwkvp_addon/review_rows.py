@@ -39,10 +39,6 @@ class CardInfo:
     note_id: int | None
     deck_id: int | None
     preset_id: int | None
-    # v5o treats creation time as an explicit source fact. Although Anki card
-    # ids ordinarily contain that timestamp, callers must not reconstruct it
-    # by decoding an opaque model identity.
-    card_creation_ms: int | None = None
 
 
 @dataclass(frozen=True)
@@ -96,8 +92,9 @@ class ReviewData:
     row_build_context: ReviewRowBuildContext | None = None
     latest_revlog_id_by_card: dict[int, int] | None = None
     complete_history: bool = True
-    # v5o preserves source history without v1's learning-sequence trimming.
-    # Keep that distinction when cached history is incrementally extended.
+    # v2o (and v3o, which reads v2o's rows) keeps source history without v1's
+    # learning-sequence trimming. Keep that distinction when cached history is
+    # incrementally extended.
     history_generation: str = "v1"
 
 
@@ -154,14 +151,6 @@ def review_data_from_dataset(
         return build_v2o_review_data(
             dataset.revlogs, cards, decks, int(dataset.next_day_at),
             exclude_deleted_card_revlogs=exclude_deleted_card_revlogs,
-        )
-    if str(model_generation).strip().lower() in {"v5", "v5o"}:
-        from .v5o_history import build_v5o_review_data
-
-        return build_v5o_review_data(
-            dataset.revlogs, cards, decks, int(dataset.next_day_at),
-            exclude_deleted_card_revlogs=exclude_deleted_card_revlogs,
-            filtered_review_normalization_policy=normalization_policy,
         )
     source_revlogs = (
         _revlogs_for_current_cards(dataset.revlogs, cards)
@@ -1244,7 +1233,6 @@ def _cards_from_dataset(dataset: Any) -> dict[int, CardInfo]:
             note_id=int(entry.note_id) if int(entry.note_id) else None,
             deck_id=deck_id,
             preset_id=deck.preset_id if deck else None,
-            card_creation_ms=int(entry.id),
         )
     return cards
 

@@ -9,6 +9,10 @@ results or filtered-review normalization (v2o goal D6, D11).
 rows included, so it stays one-to-one with the rows RWKV-SRS processes. Cram rows
 (filtered type 3 with factor 0) are never model rows: their predictions are always
 ``None`` and they do not advance the per-card review metadata used by metrics.
+
+v3o (RWKV-SRS ``model_version == "v3o"``) reads exactly these inputs; RWKV-SRS
+derives its creation blocks from the cards table itself. The module keeps its v2o
+names for the path both share (v3o goal D6, D9, D19).
 """
 
 from __future__ import annotations

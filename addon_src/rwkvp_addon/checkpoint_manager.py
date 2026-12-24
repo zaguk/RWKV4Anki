@@ -34,6 +34,7 @@ from .checkpoint_storage import (
     RustCheckpointStorageEstimate,
     ensure_rust_checkpoint_disk_space_for_estimate,
     estimate_rust_checkpoint_storage_from_counts,
+    rust_checkpoint_fixed_bytes,
     rust_checkpoint_identity_counts,
 )
 from .compact_review_data import native_review_batch_for_rows
@@ -41,8 +42,8 @@ from .constants import (
     CHECKPOINT_SAVE_INTERVAL,
     DEFAULT_MODEL_ID,
     LIVE_REVIEW_RUST_UNDO_LIMIT,
-    V2O_MODEL_SHA256,
 )
+from .gpu_details import GPUPredictionUse, remember_gpu_predictions
 from .model_generation import (
     DEFAULT_MODEL_GENERATION,
     model_generation_capabilities,
@@ -51,8 +52,7 @@ from .model_generation import (
     model_generation_supports_filtered_review_normalization,
     model_generation_supports_review_tail_context,
     model_generation_uses_exact_timestamps,
-    model_generation_uses_v2o,
-    model_generation_uses_v5o,
+    model_generation_uses_raw_collection,
     normalize_model_generation,
 )
 from .model_storage import bundled_model_path, model_storage_subdirectory
@@ -77,11 +77,16 @@ from .prediction_cache import (
     validate_evaluation_cache_file_binding,
     write_evaluation_cache,
 )
+from .profile_store import UNUSABLE_CHECKPOINT_STATUS, ProfileStore
 from .profile_store import (
     V2O_MODEL_IDENTITY_MANIFEST_KEY as PROFILE_V2O_MODEL_IDENTITY_MANIFEST_KEY,
 )
-from .profile_store import ProfileStore
 from .progress import CancelledError, ProgressReporter
+from .raw_collection import (
+    is_raw_collection_model_version,
+    raw_collection_model,
+    raw_collection_model_for_version,
+)
 from .review_rows import rebased_day_offset_origin
 from .review_tail_context import (
     CheckpointTailRows,
@@ -133,13 +138,12 @@ from .v2o_inputs import (
     v2o_day_boundary_regroups_reviews,
 )
 from .v2o_runtime import apply_v2o_catalog_delta, rebuild_v2o_with_fallback
-from .v5o_review_rows import V5oInputContext
 from .vendor_bootstrap import (
     DependencyError,
     require_rwkv_checkpoint_history_consistency,
+    require_rwkv_checkpoint_history_mismatch,
     require_rwkv_review_batch,
     require_rwkv_srs,
-    require_rwkv_v5o_review_batch,
 )
 
 if TYPE_CHECKING:
@@ -148,23 +152,39 @@ if TYPE_CHECKING:
 
 EVALUATION_CACHE_BINDING_MANIFEST_KEY = "evaluation_cache_binding"
 EVALUATION_CACHE_BINDING_VERSION = 1
-V5O_ROLLOVER_PHASE_MS_MANIFEST_KEY = "v5o_rollover_phase_ms"
-V5O_CATALOG_FINGERPRINT_MANIFEST_KEY = "v5o_catalog_fingerprint"
-# v2o (raw-collection model). These keys are new: the retired, unrelated earlier
-# v2o's ``v2o_rollover_phase_ms`` is never read (v2o goal D5).
+# v2o and v3o (raw-collection models). These keys are new: the retired, unrelated
+# earlier v2o's ``v2o_rollover_phase_ms`` is never read (v2o goal D5).
 V2O_ROLLOVER_PHASE_MS_MANIFEST_KEY = "v2o_collection_rollover_phase_ms"
 V2O_CATALOG_MANIFEST_KEY = "v2o_catalog"
 V2O_MODEL_IDENTITY_MANIFEST_KEY = PROFILE_V2O_MODEL_IDENTITY_MANIFEST_KEY
 V2O_CATALOG_FILE_NAME = "v2o_catalog.bin"
-V2O_INPUT_SCHEMA = "v2_xabdfhijklmn_card_summaries_166_v1"
 
 
-def _rollover_phase_manifest_key(generation: object) -> str:
-    return (
-        V2O_ROLLOVER_PHASE_MS_MANIFEST_KEY
-        if model_generation_uses_v2o(generation)
-        else V5O_ROLLOVER_PHASE_MS_MANIFEST_KEY
-    )
+_MODEL_OR_GENERATION_CHANGED = (
+    "The selected RWKV model or generation changed. Rebuild the checkpoint "
+    "from Anki's review history before using RWKV."
+)
+UNUSABLE_CHECKPOINT_MESSAGE = (
+    "This RWKV checkpoint's record of its own files is damaged, so it cannot be used."
+)
+DAMAGED_CHECKPOINT_MESSAGE = (
+    "This RWKV checkpoint's file is damaged: what it remembers does not match the reviews "
+    "it lists, so it cannot be used."
+)
+CHECKPOINT_FILE_REPLACED_MESSAGE = (
+    "The RWKV checkpoint's file was replaced while RWKV was using it, so RWKV did not "
+    "save over it. Your reviews in Anki are not affected. Please try again."
+)
+# RWKV-SRS raises ValueError for every fault of a saved file, a full disk included, so
+# only its wording tells these two refusals from the others (native API 87, D30).
+_NATIVE_DAMAGED_FILE = "checkpoint is damaged"
+_NATIVE_FILE_REPLACED = "now holds another state"
+_STALE_PREDICTION_CACHE_MESSAGE = (
+    "RWKV prediction cache is missing or stale. Rebuild the "
+    "checkpoint to recreate a cache aligned with the durable checkpoint."
+)
+# A history differs, and the check does not say how (v1).
+_HISTORY_DIFFERS = "history"
 
 
 class CheckpointError(RuntimeError):
@@ -193,7 +213,46 @@ class UnusableCheckpointError(LegacyCheckpointError):
 
 
 class InconsistentCheckpointError(CheckpointError):
-    pass
+    # What RWKV-SRS found, in plain words, when it says (v3o goal D4). The
+    # raw-collection generations ask it; v1's check does not say.
+    cause: str | None = None
+
+
+class ReviewsChangedError(InconsistentCheckpointError):
+    """RWKV-SRS's answer ``"rows"``: these are not the reviews the state processed.
+
+    A deleted card's reviews left the history, an answer was undone outside
+    the add-on, a review was synced in with an earlier time, a row was
+    rewritten, or the deleted-card setting changed which reviews count.
+    """
+
+    cause = (
+        "Anki's review history changed since this RWKV checkpoint was built: reviews "
+        "it processed were removed or changed, or earlier reviews were added."
+    )
+
+
+class CatalogChangedError(InconsistentCheckpointError):
+    """RWKV-SRS's answer ``"catalog"``: the same reviews, cards placed otherwise.
+
+    A card with processed reviews was moved to another deck, deleted while its
+    reviews stay in the history, or re-ranked in its note, or its deck got
+    another preset. For v3o also cards added or deleted out of creation
+    order, which groups reviewed cards into other creation blocks.
+    """
+
+    cause = (
+        "Cards changed since this RWKV checkpoint was built: cards were added, "
+        "deleted or moved, or a deck was given another options preset."
+    )
+
+
+class HistoryCheckError(CheckpointError):
+    """The history check itself failed, so there is no answer (v3o goal D4).
+
+    An error is not an inconsistency: the checkpoint is left as it is, and
+    the error is shown as an error.
+    """
 
 
 class DayBoundaryChangedError(InconsistentCheckpointError):
@@ -229,6 +288,26 @@ class CheckpointBusyError(CheckpointError):
     pass
 
 
+def _rwkv_srs_history_answer(answer: object) -> str | None:
+    """RWKV-SRS's ``history_mismatch`` answer: None, or what differs."""
+    if answer is None or isinstance(answer, str):
+        return answer
+    raise HistoryCheckError(f"RWKV-SRS gave no valid history check answer ({answer!r}).")
+
+
+def _inconsistent_history_error(
+    mismatch: str, inconsistency: str, action: str,
+) -> InconsistentCheckpointError:
+    """The error for a failed history check, worded by what RWKV-SRS found (D4).
+
+    Another answer, and v1's check, keep the general wording.
+    """
+    kind = {"rows": ReviewsChangedError, "catalog": CatalogChangedError}.get(
+        mismatch, InconsistentCheckpointError,
+    )
+    return kind(f"{kind.cause or inconsistency} {action}")
+
+
 @dataclass(frozen=True)
 class CheckpointResult:
     status: str
@@ -249,9 +328,12 @@ class ScopedLivePredictionSession:
         self,
         lease: ScopedRuntimeLease,
         native_session: Any,
+        *,
+        benchmark_gpu: bool = False,
     ) -> None:
         self._lease = lease
         self._native_session = native_session
+        self._benchmark_gpu = bool(benchmark_gpu)
         self._closed = False
         self._close_lock = threading.Lock()
 
@@ -326,6 +408,18 @@ class ScopedLivePredictionSession:
         if calculate_curves:
             self._lease._remember_undoable_curve(_live_row_card_id(review_row), curve)
         return prediction, curve
+
+    def require_benchmark_gpu_math(self) -> None:
+        """Fail when a strict GPU benchmark session's runtime changed arithmetic.
+
+        Only a session opened by ``benchmark_predict_many_live_session`` in GPU
+        mode checks anything: a production session keeps predicting when
+        RWKV-SRS has moved its runtime to FP32 arithmetic.
+        """
+
+        if self._benchmark_gpu:
+            manager = self._lease._manager
+            self._call(lambda _live: manager._require_benchmark_gpu_math(after_prediction=True))
 
     def benchmark_process_answer(self, review_row: dict[str, Any]) -> float:
         """Process one curve-free benchmark answer without production fallback."""
@@ -459,6 +553,7 @@ class ScopedLivePredictionSession:
             if self._closed:
                 return
             self._closed = True
+        self._lease._manager.update_live_gpu_use()
         try:
             self._lease._call_live_session(
                 self,
@@ -551,7 +646,7 @@ class ScopedRuntimeLease:
 
     @property
     def input_context(self) -> RuntimeInputContext | None:
-        """Expose the checkpoint-bound exact-timestamp context (v5o)."""
+        """Expose the checkpoint-bound exact-timestamp context (v2o, v3o)."""
 
         return self._manager._input_context
 
@@ -725,7 +820,9 @@ class ScopedRuntimeLease:
                 profiling=bool(profiling),
                 initial_select_limit=int(initial_select_limit),
             )
-            live = ScopedLivePredictionSession(self, native)
+            live = ScopedLivePredictionSession(
+                self, native, benchmark_gpu=predict_many_uses_gpu(mode),
+            )
             self._live_prediction_session = live
         return live
 
@@ -976,7 +1073,6 @@ class _DurableCheckpointWrite:
     checkpoint_path: Path
     storage_estimate: RustCheckpointStorageEstimate | None
     rollover_phase_ms: int | None
-    v5o_catalog_fingerprint: str | None = None
     snapshot_store: ProfileStore | None = None
     # v2o: the catalog applied to this state (durable sidecar) and its model
     # identity binding (v2o goal D5, D8).
@@ -1061,6 +1157,8 @@ class RWKVCheckpointManager:
         self._runtime_dirty = False
         self._runtime_gpu_ready: bool | None = None
         self._runtime_gpu_failure: str | None = None
+        # The scope whose Live Session predicts in a GPU mode (update_live_gpu_use).
+        self._live_gpu_scope_token: object | None = None
         self._unsaved_prediction_records = PredictionRecordSet.empty()
         self._latest_curves_by_card: dict[int, Any] | None = None
         self._latest_curves_complete = False
@@ -1162,7 +1260,7 @@ class RWKVCheckpointManager:
         """Change the history policy and discard data loaded under the old policy."""
 
         # F1 (v2o goal): only a generation without deleted-card history support
-        # is forced to exclude it; v5o-a and v2o honour the user's setting.
+        # is forced to exclude it; every current generation honours the user's setting.
         normalized = bool(exclude) or not model_generation_capabilities(
             self.model_generation
         ).deleted_card_history
@@ -1210,7 +1308,22 @@ class RWKVCheckpointManager:
 
     @property
     def has_checkpoint(self) -> bool:
-        return self._runtime is not None or self.store.active_checkpoint_path() is not None
+        return (
+            self._runtime is not None
+            or self.store.active_checkpoint_path() is not None
+            or self.checkpoint_is_unusable
+        )
+
+    @property
+    def checkpoint_is_unusable(self) -> bool:
+        """Whether a saved checkpoint exists whose manifest cannot be trusted."""
+
+        return self.store.checkpoint_status() == UNUSABLE_CHECKPOINT_STATUS
+
+    def _no_checkpoint_error(self) -> CheckpointError:
+        if self.checkpoint_is_unusable:
+            return UnusableCheckpointError(UNUSABLE_CHECKPOINT_MESSAGE)
+        return MissingCheckpointError("Initialize an RWKV checkpoint first.")
 
     @property
     def runtime_loaded(self) -> bool:
@@ -1264,7 +1377,7 @@ class RWKVCheckpointManager:
         """
 
         return (
-            model_generation_uses_v2o(self.model_generation)
+            model_generation_uses_raw_collection(self.model_generation)
             and self.store.checkpoint_status() == "invalid"
         )
 
@@ -1272,9 +1385,9 @@ class RWKVCheckpointManager:
         """v1's rule for a moved start of day, applied to a v2o checkpoint (D29)."""
 
         current = self._collection_rollover_phase_ms
-        if current is None or not model_generation_uses_v2o(self.model_generation):
+        if current is None or not model_generation_uses_raw_collection(self.model_generation):
             return False
-        saved = _rollover_phase_from_manifest(self.store.manifest(), self.model_generation)
+        saved = _rollover_phase_from_manifest(self.store.manifest())
         if saved is None or saved == current:
             return False
         return v2o_day_boundary_regroups_reviews(
@@ -1521,7 +1634,7 @@ class RWKVCheckpointManager:
         if model_generation_uses_exact_timestamps(self.model_generation):
             current_context = self._input_context_from(review_data)
             durable_phase = (
-                _rollover_phase_from_manifest(self.store.manifest(), self.model_generation)
+                _rollover_phase_from_manifest(self.store.manifest())
                 if self.store.active_checkpoint_path() is not None
                 else None
             )
@@ -1586,12 +1699,12 @@ class RWKVCheckpointManager:
         """
 
         if not model_generation_supports_review_tail_context(self.model_generation):
-            # v1's virtual-prefix cache has no v5o/v2o provenance or catalog.
+            # v1's virtual-prefix cache has no v2o/v3o catalog.
             return False
         manifest = self.store.manifest()
         if (
             model_generation_uses_exact_timestamps(self.model_generation)
-            and _rollover_phase_from_manifest(manifest, self.model_generation) is None
+            and _rollover_phase_from_manifest(manifest) is None
         ):
             # A virtual prefix deliberately skips replaying durable history.
             # Without the checkpoint's canonical phase, it cannot reconstruct
@@ -1636,7 +1749,7 @@ class RWKVCheckpointManager:
         """Persist v1's disposable cold-tail context for verified complete rows."""
 
         if not model_generation_supports_review_tail_context(self.model_generation):
-            # This v1 cache omits v5o/v2o provenance/catalog bindings and is never
+            # This v1 cache omits v2o/v3o catalog bindings and is never
             # accepted by its loader. Skip both writing and deferred-save
             # queuing; in-memory revision/history proofs remain independent.
             return
@@ -1679,6 +1792,8 @@ class RWKVCheckpointManager:
             if self._runtime is not None and self._save_thread is not None and self._save_status:
                 return self._save_status
         status = self.store.checkpoint_status()
+        if status == UNUSABLE_CHECKPOINT_STATUS:
+            return "legacy"
         manifest = self.store.manifest()
         cache_key = self._durable_status_key(status, manifest)
         if cache_key == self._durable_status_cache_key:
@@ -1719,7 +1834,7 @@ class RWKVCheckpointManager:
             self.state_precision,
             manifest.get("exclude_deleted_card_revlogs"),
             self.exclude_deleted_card_revlogs,
-            manifest.get(_rollover_phase_manifest_key(self.model_generation)),
+            manifest.get(V2O_ROLLOVER_PHASE_MS_MANIFEST_KEY),
             json.dumps(manifest.get(V2O_CATALOG_MANIFEST_KEY), sort_keys=True),
             json.dumps(manifest.get(V2O_MODEL_IDENTITY_MANIFEST_KEY), sort_keys=True),
             manifest.get(FILTERED_REVIEW_NORMALIZATION_MANIFEST_KEY),
@@ -1768,26 +1883,20 @@ class RWKVCheckpointManager:
                 partial_on_cancel=partial_on_cancel,
             )
 
-    def expected_checkpoint_storage(
-        self,
-        rows: list[dict[str, Any]],
-    ) -> RustCheckpointStorageEstimate:
-        """Plan the next full Rust checkpoint size without building its state."""
+    def expected_checkpoint_bytes(self, rows: list[dict[str, Any]]) -> int:
+        """What the next full checkpoint will probably take, without building its state."""
 
         with self._reserve_maintenance_slot("estimating checkpoint storage", require_unloaded=True):
             counts = rust_checkpoint_identity_counts(rows)
             if configured_rwkv_backend() != "rust":
-                return estimate_rust_checkpoint_storage_from_counts(counts)
+                return rust_checkpoint_fixed_bytes(counts)
             if self._should_use_runtime_worker():
                 return self._run_on_runtime_worker(
-                    lambda: self._expected_checkpoint_storage_impl(counts)
+                    lambda: self._expected_checkpoint_bytes_impl(counts)
                 )
-            return self._expected_checkpoint_storage_impl(counts)
+            return self._expected_checkpoint_bytes_impl(counts)
 
-    def _expected_checkpoint_storage_impl(
-        self,
-        counts: RustCheckpointIdentityCounts,
-    ) -> RustCheckpointStorageEstimate:
+    def _expected_checkpoint_bytes_impl(self, counts: RustCheckpointIdentityCounts) -> int:
         runtime = new_rwkvp_runtime(
             model_id=self.model_id,
             model_generation=self.model_generation,
@@ -1796,13 +1905,10 @@ class RWKVCheckpointManager:
             gpu_prediction_math=self.gpu_prediction_math,
         )
         try:
-            expected_bytes = _runtime_expected_checkpoint_size(runtime, counts)
+            expected = _expected_checkpoint_bytes(runtime, counts, before_build=True)
         finally:
             _release_runtime_resources(runtime)
-        return estimate_rust_checkpoint_storage_from_counts(
-            counts,
-            expected_checkpoint_bytes=expected_bytes,
-        )
+        return rust_checkpoint_fixed_bytes(counts) if expected is None else expected
 
     def open_scoped_runtime(
         self,
@@ -1970,11 +2076,7 @@ class RWKVCheckpointManager:
         partial_on_cancel: bool = True,
     ) -> CheckpointResult:
         self.wait_for_pending_save()
-        if model_generation_uses_v5o(self.model_generation) and self.store.active_checkpoint_path():
-            # Retained-catalog replacement must leave the old durable state
-            # authoritative until the complete replacement can be published.
-            partial_on_cancel = False
-        if model_generation_uses_v2o(self.model_generation):
+        if model_generation_uses_raw_collection(self.model_generation):
             # A v2o snapshot replay is one atomic native call (D18): there is
             # no partial prefix to keep, and the old durable state stays valid.
             partial_on_cancel = False
@@ -1995,14 +2097,6 @@ class RWKVCheckpointManager:
                 state_precision=self.state_precision,
                 gpu_prediction_math=self.gpu_prediction_math,
             )
-            if isinstance(self._input_context, V5oInputContext):
-                # Persist the complete inventory, including unreviewed cards,
-                # without allocating their causal identities before an answer.
-                runtime.rebuild_retained_history(
-                    [], cards=self._input_context.catalog_rows(),
-                    rollover_phase_ms=self._input_context.rollover_phase_ms,
-                    mode="fast",
-                )
             self._remember_runtime_metadata(runtime)
         except BaseException:
             if runtime is not None:
@@ -2012,6 +2106,9 @@ class RWKVCheckpointManager:
         prediction_records = PredictionRecordSet.empty()
         latest_curves_by_card: dict[int, Any] | None = {} if self.calculate_curves else None
         try:
+            self._require_disk_space(
+                runtime, self.store.latest_checkpoint_path, rows, before_build=True
+            )
             if isinstance(self._input_context, V2oInputContext):
                 prediction_records = self._rebuild_v2o_runtime(runtime, rows, progress)
             else:
@@ -2079,41 +2176,46 @@ class RWKVCheckpointManager:
     ) -> PredictionRecordSet:
         """Snapshot-replay the complete collection into a new v2o runtime (D18)."""
 
+        label = model_generation_label(self.model_generation)
         context = self._require_input_context()
         if not isinstance(context, V2oInputContext):
-            raise CheckpointError("v2o requires its raw-collection input context.")
+            raise CheckpointError(f"{label} requires its raw-collection input context.")
         check_cancelled = getattr(progress, "check_cancelled", None)
         if check_cancelled is not None:
             check_cancelled()
-        progress.update(0, 1, "Rebuilding v2o state from the complete review history")
+        progress.update(0, 1, f"Rebuilding {label} state from the complete review history")
         records = rebuild_v2o_with_fallback(
             runtime, rows, context,
             use_gpu=process_many_uses_gpu(self.process_many_mode),
             num_threads=PROCESS_MANY_THREADS,
         )
         self._v2o_applied_catalog = context.catalog
-        progress.update(1, 1, "Rebuilt v2o state from the complete review history")
+        progress.update(1, 1, f"Rebuilt {label} state from the complete review history")
         return records
 
     def _v2o_catalog_bytes_for_save(self) -> bytes | None:
-        if not model_generation_uses_v2o(self.model_generation):
+        if not model_generation_uses_raw_collection(self.model_generation):
             return None
         catalog = self._v2o_applied_catalog
         if catalog is None:
             catalog = self._v2o_durable_catalog()
         if catalog is None:
-            raise CheckpointError("The applied v2o catalog is unknown; reload review history.")
+            raise CheckpointError(
+                f"The applied {model_generation_label(self.model_generation)} catalog is "
+                "unknown; reload review history."
+            )
         return catalog.to_bytes()
 
     def _v2o_model_identity(self) -> dict[str, Any] | None:
-        if not model_generation_uses_v2o(self.model_generation):
+        """The configured weight set's identity (v2o goal D5; v3o's, v3o goal D8)."""
+        if not model_generation_uses_raw_collection(self.model_generation):
             return None
-        return v2o_model_identity(self.model_id)
+        return raw_collection_model(self.model_generation).model_identity(self.model_id)
 
     def _v2o_durable_catalog(self) -> V2oCatalog | None:
         """The catalog bound to the active durable v2o checkpoint, verified."""
 
-        if not model_generation_uses_v2o(self.model_generation):
+        if not model_generation_uses_raw_collection(self.model_generation):
             return None
         checkpoint_path = self.store.active_checkpoint_path()
         if checkpoint_path is None:
@@ -2123,18 +2225,23 @@ class RWKVCheckpointManager:
         cached = self._v2o_durable_catalog_cache
         if cached is not None and cached[:2] == key:
             return cached[2]
-        catalog = read_v2o_catalog_sidecar(checkpoint_path, binding)
+        catalog = read_v2o_catalog_sidecar(
+            checkpoint_path, binding, model_generation=self.model_generation,
+        )
         self._v2o_durable_catalog_cache = (*key, catalog)
         return catalog
 
     def _v2o_sync_catalog(self, runtime: Any, *, deletions: bool) -> None:
         """Apply v2o catalog upserts (before a tail) or deletions (after it), D8."""
 
-        if not model_generation_uses_v2o(self.model_generation):
+        if not model_generation_uses_raw_collection(self.model_generation):
             return
         context = self._require_input_context()
         if not isinstance(context, V2oInputContext):
-            raise CheckpointError("v2o requires its raw-collection input context.")
+            raise CheckpointError(
+                f"{model_generation_label(self.model_generation)} requires its "
+                "raw-collection input context."
+            )
         applied = self._v2o_applied_catalog
         if applied is None:
             applied = self._v2o_durable_catalog() or V2oCatalog({}, {})
@@ -2193,7 +2300,7 @@ class RWKVCheckpointManager:
         return [{"card_id": card_id} for card_id in selected]
 
     def _v2o_scope_requires_full_state(self, cards: list[dict[str, Any]] | None) -> bool:
-        if not model_generation_uses_v2o(self.model_generation) or cards is None:
+        if not model_generation_uses_raw_collection(self.model_generation) or cards is None:
             return False
         return self._v2o_scope_cards(cards) is None
 
@@ -2294,13 +2401,8 @@ class RWKVCheckpointManager:
         try:
             durable_checkpoint_path = self.store.active_checkpoint_path()
             update_checkpoint_consistency(progress, "Checking checkpoint integrity")
-            consistent = self._is_consistent(
-                runtime,
-                rows,
-                input_context=self._input_context,
-                model_generation=self.model_generation,
-            )
-            if not consistent:
+            mismatch = self._runtime_history_mismatch(runtime, rows)
+            if mismatch is not None:
                 reloaded_runtime = self._reload_runtime_from_durable_checkpoint(
                     progress,
                 )
@@ -2310,25 +2412,24 @@ class RWKVCheckpointManager:
                         progress,
                         "Rechecking durable checkpoint integrity",
                     )
-                    consistent = self._is_consistent(
-                        runtime,
-                        rows,
-                        input_context=self._input_context,
-                        model_generation=self.model_generation,
-                    )
-            day_boundary_moved = consistent and self._v2o_day_boundary_regrouped_reviews(rows)
-            if not consistent or day_boundary_moved:
+                    mismatch = self._runtime_history_mismatch(runtime, rows)
+            day_boundary_moved = (
+                mismatch is None and self._v2o_day_boundary_regrouped_reviews(rows)
+            )
+            if mismatch is not None or day_boundary_moved:
                 self._invalidate_history_verification()
                 self._durable_writer.write_manifest(
                     runtime,
                     "invalid",
                     durable_checkpoint_path,
                 )
-                if day_boundary_moved:
+                if mismatch is None:
                     raise DayBoundaryChangedError(_DAY_BOUNDARY_CHANGED_MESSAGE)
-                raise InconsistentCheckpointError(
+                raise _inconsistent_history_error(
+                    mismatch,
                     "The loaded RWKV checkpoint is inconsistent with the current review "
-                    "history. Rebuild it before relying on predictions."
+                    "history.",
+                    "Rebuild it before relying on predictions.",
                 )
             self._mark_history_verified(rows)
             return CheckpointResult(
@@ -2346,16 +2447,19 @@ class RWKVCheckpointManager:
         rows: list[dict[str, Any]],
         progress: ProgressReporter,
     ) -> CheckpointResult:
-        self._require_v5o_catalog_matches()
         checkpoint_path = self.store.active_checkpoint_path()
         if checkpoint_path is None:
-            raise MissingCheckpointError("Initialize an RWKV checkpoint first.")
+            raise self._no_checkpoint_error()
         update_checkpoint_consistency(progress, "Reading checkpoint history metadata")
         try:
             metadata = read_rust_checkpoint_metadata(checkpoint_path)
+            # The raw-collection generations ask what differs (v3o goal D4).
+            raw_collection = is_raw_collection_model_version(metadata.model_version)
             try:
-                check_checkpoint_history = require_rwkv_checkpoint_history_consistency(
-                    backend="rust"
+                check_checkpoint_history = (
+                    require_rwkv_checkpoint_history_mismatch(backend="rust")
+                    if raw_collection
+                    else require_rwkv_checkpoint_history_consistency(backend="rust")
                 )
             except DependencyError:
                 check_checkpoint_history = None
@@ -2363,46 +2467,45 @@ class RWKVCheckpointManager:
                 # Preserve compatibility with test doubles and an older staged
                 # dependency. Current bundles always take the native path. v2o
                 # has no other: this raises for it.
-                consistency_rows = self._checkpoint_consistency_rows(metadata, rows)
-                consistent = checkpoint_history_is_consistent(metadata, consistency_rows)
+                mismatch = (
+                    None
+                    if checkpoint_history_is_consistent(metadata, rows)
+                    else _HISTORY_DIFFERS
+                )
             else:
                 catalog_tables: dict[str, Any] = {}
-                if metadata.model_version == "v2o":
+                if raw_collection:
                     consistency_input = v2o_revlog_batch(rows)
                     catalog_tables = _v2o_history_check_tables(self._require_input_context())
-                elif metadata.model_version in {"v5o"}:
-                    context = self._require_input_context()
-                    batch_type = require_rwkv_v5o_review_batch(backend="rust")
-                    consistency_input = batch_type.from_columns(
-                        kind="answer",
-                        columns=context.process_columns(rows),
-                    )
                 else:
                     ReviewBatch = require_rwkv_review_batch(backend="rust")
                     consistency_input = native_review_batch_for_rows(ReviewBatch, rows)
-                consistent = bool(
-                    check_checkpoint_history(
-                        checkpoint_path,
-                        consistency_input,
-                        **catalog_tables,
-                    )
+                answer = check_checkpoint_history(
+                    checkpoint_path,
+                    consistency_input,
+                    **catalog_tables,
                 )
+                if raw_collection:
+                    mismatch = _rwkv_srs_history_answer(answer)
+                else:
+                    mismatch = None if bool(answer) else _HISTORY_DIFFERS
         except CheckpointMetadataError as exc:
             raise CheckpointError(str(exc)) from exc
         except (TypeError, ValueError) as exc:
             raise CheckpointError(str(exc)) from exc
-        day_boundary_moved = consistent and self._v2o_day_boundary_regrouped_reviews(rows)
-        if not consistent or day_boundary_moved:
+        day_boundary_moved = mismatch is None and self._v2o_day_boundary_regrouped_reviews(rows)
+        if mismatch is not None or day_boundary_moved:
             self._invalidate_history_verification()
             manifest = self.store.manifest()
             manifest["status"] = "invalid"
             self.store.write_manifest(manifest)
-            if day_boundary_moved:
+            if mismatch is None:
                 raise DayBoundaryChangedError(_DAY_BOUNDARY_CHANGED_MESSAGE)
-            raise InconsistentCheckpointError(
+            raise _inconsistent_history_error(
+                mismatch,
                 "The durable RWKV checkpoint history fingerprint is inconsistent "
-                "with the current review history. Rebuild it before relying on "
-                "predictions."
+                "with the current review history.",
+                "Rebuild it before relying on predictions.",
             )
         self._mark_history_verified(rows)
         update_checkpoint_consistency(progress, "Checkpoint review history verified")
@@ -2455,6 +2558,7 @@ class RWKVCheckpointManager:
                     cards=runtime_cards,
                 )
         durable_checkpoint_path = self.store.active_checkpoint_path()
+        mismatch: str | None = None
         day_boundary_moved = False
         if check_consistency:
             if self._history_verification_is_current(rows):
@@ -2462,16 +2566,10 @@ class RWKVCheckpointManager:
                     progress,
                     "Checkpoint consistency is already verified",
                 )
-                consistent = True
             else:
                 update_checkpoint_consistency(progress, "Checking checkpoint consistency")
-                consistent = self._is_consistent(
-                    runtime,
-                    rows,
-                    input_context=self._input_context,
-                    model_generation=self.model_generation,
-                )
-                if not consistent:
+                mismatch = self._runtime_history_mismatch(runtime, rows)
+                if mismatch is not None:
                     reloaded_runtime = self._reload_runtime_from_durable_checkpoint(
                         progress,
                     )
@@ -2481,36 +2579,29 @@ class RWKVCheckpointManager:
                             progress,
                             "Rechecking durable checkpoint consistency",
                         )
-                        consistent = self._is_consistent(
-                            runtime,
-                            rows,
-                            input_context=self._input_context,
-                            model_generation=self.model_generation,
-                        )
-                if consistent and self._v2o_day_boundary_regrouped_reviews(rows):
+                        mismatch = self._runtime_history_mismatch(runtime, rows)
+                if mismatch is None and self._v2o_day_boundary_regrouped_reviews(rows):
                     # The history is intact; the days it is counted in are not
                     # Anki's any more. v1 asks for a rebuild here, so v2o does.
-                    consistent = False
                     day_boundary_moved = True
-        else:
-            if not self._checkpoint_lineage_is_current():
-                raise CheckpointError(
-                    "RWKV checkpoint must be verified before incremental updates."
-                )
-            consistent = True
+        elif not self._checkpoint_lineage_is_current():
+            raise CheckpointError(
+                "RWKV checkpoint must be verified before incremental updates."
+            )
 
-        if not consistent:
+        if mismatch is not None or day_boundary_moved:
             self._invalidate_history_verification()
             manifest = self.store.manifest()
             acknowledged = bool(manifest.get("inconsistent_acknowledged"))
             self._durable_writer.write_manifest(runtime, "invalid", durable_checkpoint_path)
             if not (allow_inconsistent or acknowledged):
-                if day_boundary_moved:
+                if mismatch is None:
                     raise DayBoundaryChangedError(_DAY_BOUNDARY_CHANGED_MESSAGE)
-                raise InconsistentCheckpointError(
+                raise _inconsistent_history_error(
+                    mismatch,
                     "The loaded RWKV checkpoint is inconsistent with the current "
-                    "review history. Rebuild it, or acknowledge the inconsistency "
-                    "before using predictions."
+                    "review history.",
+                    "Rebuild it, or acknowledge the inconsistency before using predictions.",
                 )
         self._mark_history_verified(rows, incremental=not check_consistency)
         cache_binding_verified = self._restore_evaluation_cache_validation_from_binding()
@@ -2564,9 +2655,9 @@ class RWKVCheckpointManager:
         self._v2o_sync_catalog(runtime, deletions=False)
         # A scope whose cards changed routes loaded the complete state. Saving
         # the catalog applied above lets later leases load selectively again.
-        # A continued inconsistent checkpoint cannot be saved (its evaluation
-        # cache no longer matches the history), so it gets neither of v2o's own
-        # saves and loads the complete state for such scopes until a rebuild.
+        # A continued inconsistent checkpoint gets neither of v2o's own saves
+        # (its evaluation cache may no longer match the history) and loads the
+        # complete state for such scopes until a rebuild.
         v2o_can_save = not self._v2o_history_is_continued_inconsistent()
         v2o_catalog_save = v2o_can_save and self._v2o_catalog_save_restores_selective_scope(
             runtime_cards
@@ -2593,12 +2684,25 @@ class RWKVCheckpointManager:
             if should_save and self.calculate_curves:
                 progress.update(0, 1, "Preparing cached evaluation data for save")
                 self._ensure_latest_curves_loaded(rows)
-            prefix_records = (
-                self._prediction_record_prefixes_for_durable_update(rows, durable_prefix_count)
-                if should_save
-                else PredictionRecordSet.empty()
-            )
+            prefix_records = PredictionRecordSet.empty()
+            if should_save:
+                prefix = self._durable_prediction_record_prefix(rows, durable_prefix_count)
+                if prefix is not None:
+                    prefix_records = prefix
+                elif v2o_can_save or force_save:
+                    raise PredictionCacheError(_STALE_PREDICTION_CACHE_MESSAGE)
+                else:
+                    # v3o goal D4 (defect 4 of v0.1.3): after "Continue Anyway"
+                    # with changed reviews the durable cache no longer matches
+                    # the history, so the tail stays unsaved until a rebuild and
+                    # each lease replays it. Moved cards leave the reviews and
+                    # the cache alone; such a checkpoint saves as before.
+                    should_save = False
 
+            if should_save and was_partial:  # The rest of a cancelled build.
+                self._require_disk_space(
+                    runtime, self.store.latest_checkpoint_path, rows, before_build=True
+                )
             prediction_records = self._process_pending(runtime, pending, progress)
             self._remember_runtime_metadata(runtime)
             self._v2o_sync_catalog(runtime, deletions=True)
@@ -2908,33 +3012,37 @@ class RWKVCheckpointManager:
         allow_gpu: bool = True,
     ) -> list[float]:
         mode = self._effective_predict_many_mode
+        gpu_mode = allow_gpu and predict_many_uses_gpu(mode)
         with self._v2o_continued_checkpoint_refusals():
-            if predict_many_uses_gpu(mode):
-                if allow_gpu and self._loaded_runtime_gpu_is_ready():
-                    # RWKV-SRS owns the recoverability decision. In particular, it
-                    # retries only GpuError instances explicitly marked safe for a
-                    # CPU retry; caller errors and non-recoverable device failures
-                    # must continue to surface instead of being hidden here.
-                    return _call_runtime_predict_many(
-                        self._runtime,
-                        rows,
-                        batch_size=batch_size,
-                        mode="gpu",
-                        fallback_mode=PREDICT_MANY_FAST_MODE,
-                        input_context=self._input_context,
-                        model_generation=self.model_generation,
-                    )
+            if gpu_mode and self._loaded_runtime_gpu_is_ready():
+                # RWKV-SRS owns the recoverability decision. In particular, it
+                # retries only GpuError instances explicitly marked safe for a
+                # CPU retry; caller errors and non-recoverable device failures
+                # must continue to surface instead of being hidden here.
+                values = _call_runtime_predict_many(
+                    self._runtime,
+                    rows,
+                    batch_size=batch_size,
+                    mode="gpu",
+                    fallback_mode=PREDICT_MANY_FAST_MODE,
+                    input_context=self._input_context,
+                    model_generation=self.model_generation,
+                )
+            else:
                 # Small interactive callers may deliberately skip GPU dispatch,
                 # and a failed availability probe has not mutated prediction state.
-                mode = PREDICT_MANY_FAST_MODE
-            return _call_runtime_predict_many(
-                self._runtime,
-                rows,
-                batch_size=batch_size,
-                mode="fast" if predict_many_uses_fast(mode) else "oracle",
-                input_context=self._input_context,
-                model_generation=self.model_generation,
-            )
+                fast = predict_many_uses_gpu(mode) or predict_many_uses_fast(mode)
+                values = _call_runtime_predict_many(
+                    self._runtime,
+                    rows,
+                    batch_size=batch_size,
+                    mode="fast" if fast else "oracle",
+                    input_context=self._input_context,
+                    model_generation=self.model_generation,
+                )
+        if gpu_mode:
+            self._remember_gpu_use()
+        return values
 
     def _runtime_live_process_row(
         self,
@@ -2982,13 +3090,15 @@ class RWKVCheckpointManager:
         if runtime is None:
             raise MissingCheckpointError("No RWKV runtime is loaded.")
         if runtime_uses_exact_timestamps(runtime, model_generation=self.model_generation):
+            label = model_generation_label(self.model_generation)
             if values.get("target_timestamp_seconds") is not None:
                 raise ValueError(
-                    "v5o Live prediction accepts target_timestamp_ms, not target_timestamp_seconds."
+                    f"{label} Live prediction accepts target_timestamp_ms, "
+                    "not target_timestamp_seconds."
                 )
             values.pop("target_timestamp_seconds", None)
             if values.get("target_timestamp_ms") is None:
-                raise ValueError("v5o Live prediction requires target_timestamp_ms.")
+                raise ValueError(f"{label} Live prediction requires target_timestamp_ms.")
             values["rollover_phase_ms"] = self._require_input_context().rollover_phase_ms
         else:
             if values.get("target_timestamp_ms") is not None:
@@ -3021,9 +3131,7 @@ class RWKVCheckpointManager:
             self._disable_gpu_for_loaded_runtime(exc)
             return False
         if not ready:
-            self._disable_gpu_for_loaded_runtime(
-                RuntimeError("The selected checkpoint scope could not initialize on the GPU.")
-            )
+            self._disable_gpu_for_loaded_runtime(_gpu_refusal(runtime))
             return False
         self._runtime_gpu_ready = True
         self._runtime_gpu_failure = None
@@ -3036,6 +3144,38 @@ class RWKVCheckpointManager:
         if callable(release):
             with suppress(Exception):
                 release()
+
+    def _remember_gpu_use(self) -> None:
+        """Keep for GPU Details what the latest predictions in a GPU mode ran on.
+
+        RWKV-SRS has no profile of its GPU predictor when the CPU predicted instead.
+        """
+
+        with suppress(Exception):
+            remember_gpu_predictions(GPUPredictionUse(
+                at=time.time(),
+                model_generation=self.model_generation,
+                requested_math=self._scope_gpu_prediction_math or self.gpu_prediction_math,
+                profile=self._runtime.gpu_profile("predict"),
+                failure=self._runtime_gpu_failure or "",
+            ))
+
+    def update_live_gpu_use(self) -> bool:
+        """The same for a Live Session that is running in a GPU mode; False without one.
+
+        Asked when GPU Details opens and when the session ends, not after every
+        answer: RWKV-SRS can move the session to FP32 arithmetic or the CPU at any
+        prediction.
+        """
+
+        token = self._live_gpu_scope_token
+        if token is None or token is not self._active_scope_token:
+            return False
+        try:
+            self._run_scoped_call(token, self._remember_gpu_use)
+        except CheckpointError:  # the scope closed in the meantime
+            return False
+        return True
 
     def _scoped_predict_many(
         self,
@@ -3165,13 +3305,14 @@ class RWKVCheckpointManager:
                 "The bundled RWKV-SRS runtime does not provide predict_many_live_session()."
             )
         if runtime_uses_exact_timestamps(runtime, model_generation=self.model_generation):
+            label = model_generation_label(self.model_generation)
             if initial_target_timestamp_seconds is not None:
                 raise ValueError(
-                    "v5o Live prediction accepts initial_target_timestamp_ms, "
+                    f"{label} Live prediction accepts initial_target_timestamp_ms, "
                     "not initial_target_timestamp_seconds."
                 )
             if initial_target_timestamp_ms is None:
-                raise ValueError("v5o Live prediction requires initial_target_timestamp_ms.")
+                raise ValueError(f"{label} Live prediction requires initial_target_timestamp_ms.")
             target_kwargs: dict[str, Any] = {
                 "initial_target_timestamp_ms": initial_target_timestamp_ms,
                 "initial_rollover_phase_ms": (self._require_input_context().rollover_phase_ms),
@@ -3195,7 +3336,8 @@ class RWKVCheckpointManager:
             if mode is not None
             else self._effective_predict_many_mode
         )
-        if predict_many_uses_gpu(selected_mode) and not self._loaded_runtime_gpu_is_ready():
+        gpu_mode = predict_many_uses_gpu(selected_mode)
+        if gpu_mode and not self._loaded_runtime_gpu_is_ready():
             reason = self._runtime_gpu_failure or "GPU prediction is unavailable."
             if strict_gpu:
                 raise RuntimeError(
@@ -3224,7 +3366,11 @@ class RWKVCheckpointManager:
             kwargs["fallback_mode"] = PREDICT_MANY_FAST_MODE
         seeds = self._runtime_live_candidates(candidates)
         with self._v2o_continued_checkpoint_refusals():
-            return factory(seeds, **kwargs)
+            native = factory(seeds, **kwargs)
+        if gpu_mode and not strict_gpu:
+            self._live_gpu_scope_token = self._active_scope_token
+            self._remember_gpu_use()
+        return native
 
     def _benchmark_predict_many_impl(
         self,
@@ -3244,7 +3390,7 @@ class RWKVCheckpointManager:
         if normalized_mode == "gpu":
             self._require_benchmark_gpu_math()
         with self._v2o_continued_checkpoint_refusals():
-            return _call_runtime_predict_many(
+            values = _call_runtime_predict_many(
                 self._runtime,
                 rows,
                 batch_size=_positive_optional_int(batch_size),
@@ -3252,15 +3398,28 @@ class RWKVCheckpointManager:
                 input_context=self._input_context,
                 model_generation=self.model_generation,
             )
+        if normalized_mode == "gpu":
+            self._require_benchmark_gpu_math(after_prediction=True)
+        return values
 
-    def _require_benchmark_gpu_math(self) -> None:
+    def _require_benchmark_gpu_math(self, *, after_prediction: bool = False) -> None:
+        """Refuse a benchmark whose runtime computes with other GPU arithmetic.
+
+        Before a measurement this initializes the predictor and reads what it
+        runs. RWKV-SRS also checks FP16 arithmetic while it runs (native API
+        84) and answers with FP32 arithmetic from the first failed check on,
+        so the same question is asked again ``after_prediction``.
+        """
+
         requested = self._scope_gpu_prediction_math or self.gpu_prediction_math
         if getattr(self._runtime, "gpu_prediction_math", "fp32") != requested:
             raise RuntimeError("The benchmark runtime did not honor its GPU arithmetic choice.")
-        initialize = getattr(self._runtime, "initialize_gpu", None)
-        if not callable(initialize):
+        read_profile = getattr(
+            self._runtime, "gpu_profile" if after_prediction else "initialize_gpu", None,
+        )
+        if not callable(read_profile):
             raise RuntimeError("GPU benchmarks require native GPU profile validation.")
-        profile = initialize("predict")
+        profile = read_profile("predict") or {}
         if profile.get("prediction_math") != requested:
             label = "GPU (Full FP16)" if requested == "fp16" else "GPU"
             raise RuntimeError(
@@ -3509,23 +3668,8 @@ class RWKVCheckpointManager:
     ):
         checkpoint_path = self.store.active_checkpoint_path()
         self._require_checkpoint_selection_matches()
-        self._require_v5o_catalog_matches()
-        if model_generation_uses_v2o(self.model_generation):
+        if model_generation_uses_raw_collection(self.model_generation):
             cards = self._v2o_scope_cards(cards)
-        if cards is not None and isinstance(self._input_context, V5oInputContext):
-            catalog = self._input_context.cards
-            # Native selective scopes need the retained hierarchy as well as
-            # card IDs, even though v5o query and Live seed rows are ID-only.
-            cards = [
-                {
-                    "card_id": int(row["card_id"]),
-                    **{
-                        field: getattr(catalog[int(row["card_id"])], field)
-                        for field in ("note_id", "deck_id", "preset_id", "card_creation_ms")
-                    },
-                }
-                for row in cards
-            ]
         scope_key = _scope_key(cards)
         if (
             self._runtime is not None
@@ -3536,22 +3680,10 @@ class RWKVCheckpointManager:
         ):
             return self._runtime
         if checkpoint_path is None:
-            raise MissingCheckpointError("Initialize an RWKV checkpoint first.")
-        self._raise_if_legacy_rust_checkpoint_path(checkpoint_path)
+            raise self._no_checkpoint_error()
+        checkpoint_kwargs = self._checkpoint_load_kwargs(checkpoint_path)
         update_checkpoint_load(progress, "Loading RWKV checkpoint")
-        RWKV_SRS = require_rwkv_srs()
-        checkpoint_kwargs: dict[str, Any] = {"checkpoint": checkpoint_path}
-        if cards is not None:
-            checkpoint_kwargs["cards"] = cards
-        runtime = RWKV_SRS(
-            **checkpoint_kwargs,
-            **_runtime_constructor_kwargs(
-                configured_rwkv_backend(),
-                process_many_mode=self.process_many_mode,
-                state_precision=self.state_precision,
-                gpu_prediction_math=self._scope_gpu_prediction_math or self.gpu_prediction_math,
-            ),
-        )
+        runtime = self._open_checkpoint(checkpoint_kwargs, cards)
         self._release_loaded_runtime()
         self._runtime = runtime
         self._runtime_gpu_ready = None
@@ -3574,21 +3706,9 @@ class RWKVCheckpointManager:
         self._require_checkpoint_selection_matches()
         if checkpoint_path is None:
             return self._runtime
-        self._raise_if_legacy_rust_checkpoint_path(checkpoint_path)
+        checkpoint_kwargs = self._checkpoint_load_kwargs(checkpoint_path)
         update_checkpoint_consistency(progress, "Reloading durable RWKV checkpoint")
-        RWKV_SRS = require_rwkv_srs()
-        checkpoint_kwargs: dict[str, Any] = {"checkpoint": checkpoint_path}
-        if self._loaded_scope_cards is not None:
-            checkpoint_kwargs["cards"] = list(self._loaded_scope_cards)
-        runtime = RWKV_SRS(
-            **checkpoint_kwargs,
-            **_runtime_constructor_kwargs(
-                configured_rwkv_backend(),
-                process_many_mode=self.process_many_mode,
-                state_precision=self.state_precision,
-                gpu_prediction_math=self._scope_gpu_prediction_math or self.gpu_prediction_math,
-            ),
-        )
+        runtime = self._open_checkpoint(checkpoint_kwargs, self._loaded_scope_cards)
         self._release_loaded_runtime()
         self._runtime = runtime
         self._loaded_path = str(checkpoint_path)
@@ -3603,6 +3723,29 @@ class RWKVCheckpointManager:
         self._invalidate_history_verification()
         update_checkpoint_consistency(progress, "Reloaded durable RWKV checkpoint")
         return runtime
+
+    def _open_checkpoint(self, checkpoint_kwargs: dict[str, Any], cards):
+        """A runtime with the saved state of ``cards``, or with all of it for None."""
+
+        RWKV_SRS = require_rwkv_srs()
+        if cards is not None:
+            checkpoint_kwargs["cards"] = list(cards)
+        try:
+            return RWKV_SRS(
+                **checkpoint_kwargs,
+                **_runtime_constructor_kwargs(
+                    configured_rwkv_backend(),
+                    process_many_mode=self.process_many_mode,
+                    state_precision=self.state_precision,
+                    gpu_prediction_math=(
+                        self._scope_gpu_prediction_math or self.gpu_prediction_math
+                    ),
+                ),
+            )
+        except ValueError as exc:
+            if _NATIVE_DAMAGED_FILE not in str(exc):
+                raise
+            raise UnusableCheckpointError(DAMAGED_CHECKPOINT_MESSAGE) from exc
 
     def _legacy_rust_checkpoint_requires_rebuild(self) -> bool:
         if configured_rwkv_backend() != "rust":
@@ -3632,19 +3775,43 @@ class RWKVCheckpointManager:
             self.store.active_checkpoint_path() is not None
             and not self._checkpoint_model_matches_config()
         ):
-            raise LegacyCheckpointError(
-                "The selected RWKV model or generation changed. Rebuild the checkpoint "
-                "from Anki's review history before using RWKV."
-            )
+            raise LegacyCheckpointError(_MODEL_OR_GENERATION_CHANGED)
 
-    def _raise_if_legacy_rust_checkpoint_path(self, checkpoint_path: Path) -> None:
+    def _checkpoint_load_kwargs(self, checkpoint_path: Path) -> dict[str, Any]:
+        """What to open a saved checkpoint with; refuse one that needs a rebuild."""
+
+        kwargs: dict[str, Any] = {"checkpoint": checkpoint_path}
         if configured_rwkv_backend() != "rust":
-            return
+            return kwargs
         try:
             metadata = read_rust_checkpoint_metadata(checkpoint_path)
         except CheckpointMetadataError:
-            return
+            return kwargs
         self._raise_if_legacy_rust_checkpoint(metadata)
+        model = self._moved_checkpoint_model(metadata)
+        if model is not None:
+            kwargs["checkpoint_model"] = model
+        return kwargs
+
+    def _moved_checkpoint_model(self, metadata: RustCheckpointMetadata) -> Path | None:
+        """The bundled model's present path, when the checkpoint names another.
+
+        A checkpoint stores its model's absolute path, so it names the old place
+        after Anki's data folder moved. Only the very weights it was built with,
+        by their recorded SHA-256, may take its place; RWKV-SRS checks that too.
+        Checkpoints written before RWKV4Anki 0.1.3 may not record it.
+        """
+
+        stored = metadata.values.get("model_path")
+        if metadata.values.get("model_id") is not None or not isinstance(stored, str):
+            return None
+        bundled = bundled_model_path(self.model_id, model_generation=self.model_generation)
+        if bundled is None or stored in (str(bundled), str(bundled.resolve())):
+            return None
+        recorded = metadata.model_identity.get("artifact_sha256")
+        if recorded is None or recorded != hashlib.sha256(bundled.read_bytes()).hexdigest():
+            return None
+        return bundled
 
     def _raise_if_legacy_rust_checkpoint(
         self,
@@ -3668,6 +3835,8 @@ class RWKVCheckpointManager:
                 "This RWKV checkpoint uses the obsolete Rust binary-v1 storage "
                 "format. Rebuild it from Anki's review history before using RWKV."
             )
+        if self._checkpoint_file_is_another_generations(metadata):
+            return _MODEL_OR_GENERATION_CHANGED
         if v2o_checkpoint_predates_catalog_fingerprint(metadata):
             # RWKV-SRS 0.1.2 refuses to check or load it (its D39 and D42).
             return (
@@ -3676,8 +3845,8 @@ class RWKVCheckpointManager:
                 "Rebuild it from Anki's review history before using RWKV."
             )
         if (
-            metadata.model_version in {"v5o", "v2o"}
-            and _rollover_phase_from_manifest(self.store.manifest(), self.model_generation) is None
+            model_generation_uses_exact_timestamps(metadata.model_version)
+            and _rollover_phase_from_manifest(self.store.manifest()) is None
         ):
             return (
                 "This checkpoint predates its generation's canonical rollover-phase contract. "
@@ -3692,11 +3861,25 @@ class RWKVCheckpointManager:
             )
         return None
 
+    def _checkpoint_file_is_another_generations(self, metadata: RustCheckpointMetadata) -> bool:
+        """Whether the checkpoint file itself names another raw-collection model.
+
+        v2o and v3o read identical inputs, so only the file's own model version
+        tells their states apart before RWKV-SRS is asked to load one; a file of
+        the other generation is never loaded, whatever its manifest says (v3o
+        goal D8, §7.2). Files of v1 are left to their existing checks.
+        """
+
+        if model_generation_uses_raw_collection(self.model_generation):
+            expected = raw_collection_model(self.model_generation).model_version
+            return metadata.model_version != expected
+        return is_raw_collection_model_version(metadata.model_version)
+
     def _checkpoint_model_reference_requires_rebuild(
         self,
         metadata: RustCheckpointMetadata,
     ) -> bool:
-        """Detect checkpoint references the bundled runtime cannot relocate.
+        """Detect model references that cannot be resolved here.
 
         The runtime resolves a checkpoint ``model_id`` only in the old
         flat ``pretrained/`` directory. New runtimes are constructed with an
@@ -3724,7 +3907,7 @@ class RWKVCheckpointManager:
             return not legacy_flat_path.is_file()
 
         model_path = metadata.values.get("model_path")
-        if model_path is None:
+        if model_path is None or self._moved_checkpoint_model(metadata) is not None:
             return False
         try:
             return not Path(model_path).is_file()
@@ -3781,6 +3964,17 @@ class RWKVCheckpointManager:
         rows: list[dict[str, Any]],
         start_count: int,
     ) -> PredictionRecordSet:
+        records = self._durable_prediction_record_prefix(rows, start_count)
+        if records is None:
+            raise PredictionCacheError(_STALE_PREDICTION_CACHE_MESSAGE)
+        return records
+
+    def _durable_prediction_record_prefix(
+        self,
+        rows: list[dict[str, Any]],
+        start_count: int,
+    ) -> PredictionRecordSet | None:
+        """The durable cache's first ``start_count`` records, or None if it lacks them."""
         if not start_count:
             return PredictionRecordSet.empty()
 
@@ -3790,10 +3984,7 @@ class RWKVCheckpointManager:
             self._prediction_cache_specs,
             start_count,
         ):
-            raise PredictionCacheError(
-                "RWKV prediction cache is missing or stale. Rebuild the "
-                "checkpoint to recreate a cache aligned with the durable checkpoint."
-            )
+            return None
         return records.slice(start_count)
 
     def _load_available_prediction_records(
@@ -4030,6 +4221,33 @@ class RWKVCheckpointManager:
                 continue
         return None
 
+    def _require_disk_space(
+        self,
+        runtime,
+        checkpoint_path: Path,
+        rows: list[dict[str, Any]],
+        *,
+        before_build: bool = False,
+    ) -> RustCheckpointStorageEstimate | None:
+        """Reclaim abandoned writes, then refuse when the checkpoint would not fit.
+
+        Before a build, so that a refusal does not cost its work (v3o goal D33), and
+        again when saving: the finished state's size is known, and the disk may have
+        filled up since.
+        """
+
+        estimate = _rust_checkpoint_storage_estimate(runtime, rows, before_build=before_build)
+        self._durable_writer.cleanup_snapshots(runtime)
+        _remove_stale_checkpoint_tmp(checkpoint_path)
+        _ensure_checkpoint_write_has_disk_space(
+            runtime,
+            checkpoint_path,
+            rows,
+            storage_estimate=estimate,
+            before_build=before_build,
+        )
+        return estimate
+
     def _save_checkpoint_and_cache(
         self,
         runtime,
@@ -4044,15 +4262,7 @@ class RWKVCheckpointManager:
         if self.calculate_curves and not self._latest_curves_complete:
             update_checkpoint_curve_data(progress, "Loading complete RWKV curve data")
             self._ensure_latest_curves_loaded(rows)
-        storage_estimate = _rust_checkpoint_storage_estimate(runtime, rows)
-        self._durable_writer.cleanup_snapshots(runtime)
-        _remove_stale_checkpoint_tmp(checkpoint_path)
-        _ensure_checkpoint_write_has_disk_space(
-            runtime,
-            checkpoint_path,
-            rows,
-            storage_estimate=storage_estimate,
-        )
+        storage_estimate = self._require_disk_space(runtime, checkpoint_path, rows)
         staged = self.store.create_checkpoint_snapshot()
         checkpoint_path = (
             staged.partial_checkpoint_path if status == "partial" else staged.latest_checkpoint_path
@@ -4070,10 +4280,6 @@ class RWKVCheckpointManager:
                 self._require_input_context().rollover_phase_ms
                 if model_generation_uses_exact_timestamps(self.model_generation)
                 else None
-            ),
-            v5o_catalog_fingerprint=(
-                self._input_context.catalog_fingerprint()
-                if isinstance(self._input_context, V5oInputContext) else None
             ),
             snapshot_store=staged,
             v2o_catalog=self._v2o_catalog_bytes_for_save(),
@@ -4233,10 +4439,12 @@ class RWKVCheckpointManager:
             if manifest_generation is None
             else manifest_generation == self.model_generation
         )
-        if model_generation_uses_v2o(self.model_generation) and generation_matches:
+        if model_generation_uses_raw_collection(self.model_generation) and generation_matches:
             # D5: a v2o slot is trusted only with every current binding; the
-            # retired earlier v2o's manifests never carry them.
-            if manifest.get(V2O_MODEL_IDENTITY_MANIFEST_KEY) != v2o_model_identity(self.model_id):
+            # retired earlier v2o's manifests never carry them. A v3o slot
+            # likewise, and its identity names v3o: a v2o manifest is never a
+            # v3o checkpoint, nor the reverse (v3o goal D8).
+            if manifest.get(V2O_MODEL_IDENTITY_MANIFEST_KEY) != self._v2o_model_identity():
                 return False
             if not _v2o_catalog_binding_is_well_formed(manifest.get(V2O_CATALOG_MANIFEST_KEY)):
                 return False
@@ -4254,11 +4462,6 @@ class RWKVCheckpointManager:
         deleted_policy = manifest.get("exclude_deleted_card_revlogs")
         if deleted_policy is not None and deleted_policy != self.exclude_deleted_card_revlogs:
             return False
-        if isinstance(self._input_context, V5oInputContext) and (
-            manifest.get(V5O_CATALOG_FINGERPRINT_MANIFEST_KEY)
-            != self._input_context.catalog_fingerprint()
-        ):
-            return False
         if not model_generation_supports_filtered_review_normalization(self.model_generation):
             # The profile's filtered-review interpretation is not an input of
             # this generation, so changing it never invalidates its checkpoint.
@@ -4267,21 +4470,6 @@ class RWKVCheckpointManager:
             manifest,
             self.filtered_review_normalization_policy,
         )
-
-    def _require_v5o_catalog_matches(self) -> None:
-        if not model_generation_uses_v5o(self.model_generation):
-            return
-        context = self._require_input_context()
-        if not isinstance(context, V5oInputContext):
-            raise CheckpointError("v5o requires its retained-history catalog before loading state.")
-        manifest = self.store.manifest()
-        if self.store.active_checkpoint_path() is not None and (
-            manifest.get(V5O_CATALOG_FINGERPRINT_MANIFEST_KEY) != context.catalog_fingerprint()
-        ):
-            raise InconsistentCheckpointError(
-                "v5o's retained card catalog changed or is missing. Rebuild the complete "
-                "checkpoint from current Anki history before using predictions."
-            )
 
     def _invalid_checkpoint_acknowledged(self) -> bool:
         manifest = self.store.manifest()
@@ -4302,6 +4490,59 @@ class RWKVCheckpointManager:
         manifest = self.store.manifest()
         manifest["status"] = "invalid"
         self.store.write_manifest(manifest)
+
+    def _runtime_history_mismatch(self, runtime, rows: list[dict[str, Any]]) -> str | None:
+        """What differs between the state's history and ``rows``; None if nothing.
+
+        The raw-collection generations ask RWKV-SRS, which says what differs
+        (v3o goal D4). v1 keeps its check as it was (v3o goal D7):
+        any difference, or any error, is ``_HISTORY_DIFFERS``.
+        """
+        if model_generation_uses_raw_collection(
+            getattr(runtime, "model_version", None) or self.model_generation
+        ):
+            return self._raw_collection_history_mismatch(
+                runtime,
+                rows,
+                input_context=self._input_context,
+                model_generation=self.model_generation,
+            )
+        consistent = self._is_consistent(
+            runtime,
+            rows,
+            input_context=self._input_context,
+            model_generation=self.model_generation,
+        )
+        return None if consistent else _HISTORY_DIFFERS
+
+    @staticmethod
+    def _raw_collection_history_mismatch(
+        runtime,
+        rows: list[dict[str, Any]],
+        *,
+        input_context: RuntimeInputContext | None,
+        model_generation: str,
+    ) -> str | None:
+        """RWKV-SRS's answer for v2o or v3o: "rows", "catalog" or None.
+
+        An error during the check is raised as an error, not reported as a
+        difference (v3o goal D4).
+        """
+        try:
+            answer = runtime.history_mismatch(
+                runtime_process_many_input(
+                    runtime,
+                    rows,
+                    input_context=input_context,
+                    model_generation=model_generation,
+                ),
+                **_v2o_history_check_tables(input_context),
+            )
+        except Exception as exc:
+            raise HistoryCheckError(
+                f"RWKV could not check the checkpoint against Anki's review history: {exc}"
+            ) from exc
+        return _rwkv_srs_history_answer(answer)
 
     @staticmethod
     def _is_consistent(
@@ -4327,7 +4568,7 @@ class RWKVCheckpointManager:
                 )
             catalog_tables = (
                 _v2o_history_check_tables(input_context)
-                if model_generation_uses_v2o(
+                if model_generation_uses_raw_collection(
                     getattr(runtime, "model_version", None) or model_generation
                 )
                 else {}
@@ -4337,15 +4578,6 @@ class RWKVCheckpointManager:
             )
         except Exception:
             return False
-
-    def _checkpoint_consistency_rows(
-        self,
-        metadata: RustCheckpointMetadata,
-        rows: list[dict[str, Any]],
-    ) -> Iterable[Mapping[str, Any]]:
-        if metadata.model_version not in {"v5o"}:
-            return rows
-        return tuple(self._require_input_context().process_row(row) for row in rows)
 
     def _require_input_context(self) -> RuntimeInputContext:
         if self._input_context is None:
@@ -4401,14 +4633,13 @@ def write_comparison_checkpoint(
             if model_generation_uses_exact_timestamps(model_generation) and context is not None
             else None
         ),
-        v5o_catalog_fingerprint=(
-            context.catalog_fingerprint() if isinstance(context, V5oInputContext) else None
-        ),
         v2o_catalog=(
             context.catalog.to_bytes() if isinstance(context, V2oInputContext) else None
         ),
         v2o_model_identity=(
-            v2o_model_identity(model_id) if isinstance(context, V2oInputContext) else None
+            raw_collection_model(model_generation).model_identity(model_id)
+            if isinstance(context, V2oInputContext)
+            else None
         ),
     ))
 
@@ -4444,9 +4675,13 @@ class _DurableCheckpointWriter:
     def cleanup_snapshots(self, runtime, *, keep_paths: Iterable[Path] = ()) -> None:
         """Reclaim abandoned writes only while preserving live native backing."""
         protected = list(keep_paths)
-        backing_path = getattr(runtime, "_backing_checkpoint_path", None)
-        if backing_path is not None:
-            protected.append(Path(backing_path))
+        if getattr(runtime, "_state_scope", None) is not None:
+            # The complete file that a partly loaded state saves over. RWKV-SRS has no
+            # public name for it: ask without a default, so that a renamed attribute
+            # fails here instead of leaving the file to the cleanup.
+            backing = runtime._backing_checkpoint
+            if backing is not None:
+                protected.append(Path(backing.path))
         with suppress(OSError):
             self.store.cleanup_checkpoint_snapshots(keep_paths=protected)
 
@@ -4493,9 +4728,12 @@ class _DurableCheckpointWriter:
         ):
             raise CheckpointError("Saved checkpoint history does not match its evaluation rows.")
         v2o_catalog_binding = None
-        if model_generation_uses_v2o(self.model_generation):
+        if model_generation_uses_raw_collection(self.model_generation):
             if write.v2o_catalog is None or write.v2o_model_identity is None:
-                raise CheckpointError("A v2o checkpoint requires its catalog and model identity.")
+                raise CheckpointError(
+                    f"A {model_generation_label(self.model_generation)} checkpoint requires "
+                    "its catalog and model identity."
+                )
             v2o_catalog_binding = _write_v2o_catalog_sidecar(
                 checkpoint_path.parent / V2O_CATALOG_FILE_NAME, write.v2o_catalog,
             )
@@ -4506,7 +4744,6 @@ class _DurableCheckpointWriter:
             day_offset_origin=_day_offset_origin_from_rows(write.rows),
             evaluation_cache_written=True,
             rollover_phase_ms=write.rollover_phase_ms,
-            v5o_catalog_fingerprint=write.v5o_catalog_fingerprint,
             v2o_catalog_binding=v2o_catalog_binding,
             v2o_model_identity=write.v2o_model_identity,
             previous_manifest=self.store.manifest(),
@@ -4528,7 +4765,6 @@ class _DurableCheckpointWriter:
         day_offset_origin: int | None = None,
         evaluation_cache_written: bool = False,
         rollover_phase_ms: int | None = None,
-        v5o_catalog_fingerprint: str | None = None,
         v2o_catalog_binding: Mapping[str, Any] | None = None,
         v2o_model_identity: Mapping[str, Any] | None = None,
         previous_manifest: dict[str, Any] | None = None,
@@ -4583,23 +4819,17 @@ class _DurableCheckpointWriter:
             rollover_phase_ms = (
                 rollover_phase_ms
                 if rollover_phase_ms is not None
-                else _rollover_phase_from_manifest(old_manifest, self.model_generation)
+                else _rollover_phase_from_manifest(old_manifest)
             )
             if rollover_phase_ms is not None:
-                manifest[_rollover_phase_manifest_key(self.model_generation)] = int(
-                    rollover_phase_ms
-                )
-        if model_generation_uses_v2o(self.model_generation):
+                manifest[V2O_ROLLOVER_PHASE_MS_MANIFEST_KEY] = int(rollover_phase_ms)
+        if model_generation_uses_raw_collection(self.model_generation):
             catalog = v2o_catalog_binding or old_manifest.get(V2O_CATALOG_MANIFEST_KEY)
             identity = v2o_model_identity or old_manifest.get(V2O_MODEL_IDENTITY_MANIFEST_KEY)
             if catalog is not None:
                 manifest[V2O_CATALOG_MANIFEST_KEY] = dict(catalog)
             if identity is not None:
                 manifest[V2O_MODEL_IDENTITY_MANIFEST_KEY] = dict(identity)
-        if model_generation_uses_v5o(self.model_generation):
-            manifest[V5O_CATALOG_FINGERPRINT_MANIFEST_KEY] = (
-                v5o_catalog_fingerprint or old_manifest.get(V5O_CATALOG_FINGERPRINT_MANIFEST_KEY)
-            )
         # Status-only updates must keep pointing at the same immutable snapshot.
         # A newly staged manifest gets its own ID at publication, never the old
         # snapshot's ID.
@@ -4654,7 +4884,12 @@ def _write_checkpoint_atomic(
         # temporary file and atomically replace ``path``. Saving to our secondary
         # temporary name would make the runtime remember a backing path that we
         # immediately rename away.
-        runtime.save_checkpoint(path)
+        try:
+            runtime.save_checkpoint(path)
+        except ValueError as exc:
+            if _NATIVE_FILE_REPLACED not in str(exc):
+                raise
+            raise CheckpointError(CHECKPOINT_FILE_REPLACED_MESSAGE) from exc
         return
 
     tmp = _remove_stale_checkpoint_tmp(path)
@@ -4684,13 +4919,18 @@ def _ensure_checkpoint_write_has_disk_space(
     rows: list[dict[str, Any]],
     *,
     storage_estimate: RustCheckpointStorageEstimate | None = None,
+    before_build: bool = False,
 ) -> None:
     if configured_rwkv_backend() == "rust" or _runtime_is_rust(runtime):
         try:
-            estimate = storage_estimate or _rust_checkpoint_storage_estimate(runtime, rows)
+            estimate = storage_estimate or _rust_checkpoint_storage_estimate(
+                runtime, rows, before_build=before_build
+            )
             if estimate is None:  # pragma: no cover - guarded by the Rust branch
                 return
-            ensure_rust_checkpoint_disk_space_for_estimate(estimate, path)
+            ensure_rust_checkpoint_disk_space_for_estimate(
+                estimate, path, before_build=before_build
+            )
         except StorageDiskSpaceError as exc:
             raise InsufficientCheckpointDiskSpaceError(str(exc)) from exc
 
@@ -4698,32 +4938,54 @@ def _ensure_checkpoint_write_has_disk_space(
 def _rust_checkpoint_storage_estimate(
     runtime,
     rows: list[dict[str, Any]],
+    *,
+    before_build: bool = False,
 ) -> RustCheckpointStorageEstimate | None:
     if configured_rwkv_backend() != "rust" and not _runtime_is_rust(runtime):
         return None
     counts = rust_checkpoint_identity_counts(rows)
-    expected_bytes = _runtime_expected_checkpoint_size(runtime, counts)
     return estimate_rust_checkpoint_storage_from_counts(
         counts,
-        expected_checkpoint_bytes=expected_bytes,
+        expected_checkpoint_bytes=_expected_checkpoint_bytes(
+            runtime, counts, before_build=before_build
+        ),
     )
 
 
-def _runtime_expected_checkpoint_size(
+def _gpu_refusal(runtime: Any) -> BaseException:
+    """Why the runtime's ``gpu_available("predict")`` said no."""
+
+    initialize = getattr(runtime, "initialize_gpu", None)
+    if callable(initialize):
+        try:
+            initialize("predict")
+        except (RuntimeError, ValueError) as exc:
+            return exc
+    return RuntimeError("The selected checkpoint scope could not initialize on the GPU.")
+
+
+def _expected_checkpoint_bytes(
     runtime,
     counts: RustCheckpointIdentityCounts,
+    *,
+    before_build: bool,
 ) -> int | None:
-    if getattr(runtime, "model_version", None) in {"v5o", "v2o"}:
-        # API 76's public facade describes a model-specific helper, but its
-        # native dispatch still rejects v5o. For v2o RWKV-SRS computes v1's
-        # layout from entity counts that are internal to its state (its D34), so
-        # the result is an estimate. Retain the conservative FP32-sized
-        # fallback even for FP16: a measured v2o FP32 file is 0.98 of it.
-        return None
+    """RWKV-SRS's size for a checkpoint of ``runtime`` with these counts.
+
+    It respects the storage precision and counts v3o's creation blocks in the
+    state (all of the checkpoint's, also when only part of it is loaded). Before
+    a build there are none to count, so the usual number of them is added (v3o
+    goal D32). None: a test backend without this estimate.
+    """
+
     expected_checkpoint_size = getattr(runtime, "expected_checkpoint_size", None)
     if not callable(expected_checkpoint_size):
         return None
-    return int(expected_checkpoint_size(**counts.as_kwargs()))
+    expected = int(expected_checkpoint_size(**counts.as_kwargs()))
+    raw_collection = raw_collection_model_for_version(getattr(runtime, "model_version", None))
+    if before_build and raw_collection is not None:
+        expected += raw_collection.expected_block_bytes(counts, runtime.state_precision)
+    return expected
 
 
 def _runtime_is_rust(runtime) -> bool:
@@ -5002,12 +5264,7 @@ def _v2o_history_check_tables(context: RuntimeInputContext | None) -> dict[str, 
 def v2o_model_identity(model_id: str) -> dict[str, Any]:
     """The manifest-level identity binding of one v2o weight set (D5)."""
 
-    return {
-        "model_version": "v2o",
-        "model_id": str(model_id),
-        "artifact_sha256": V2O_MODEL_SHA256.get(str(model_id)),
-        "input_schema": V2O_INPUT_SCHEMA,
-    }
+    return raw_collection_model("v2o").model_identity(model_id)
 
 
 def _v2o_catalog_binding_is_well_formed(value: object) -> bool:
@@ -5036,29 +5293,35 @@ def _write_v2o_catalog_sidecar(path: Path, payload: bytes) -> dict[str, Any]:
     }
 
 
-def read_v2o_catalog_sidecar(checkpoint_path: Path | str, binding: object) -> V2oCatalog:
-    """Read and verify the catalog bound to a durable v2o checkpoint.
+def read_v2o_catalog_sidecar(
+    checkpoint_path: Path | str, binding: object, *, model_generation: str,
+) -> V2oCatalog:
+    """Read and verify the catalog bound to a durable v2o or v3o checkpoint.
 
     Without it the add-on cannot tell which catalog the state was given, so a
     missing or damaged file leaves only a rebuild (``UnusableCheckpointError``).
+    The messages name ``model_generation``, the generation whose checkpoint it is.
     """
 
+    label = model_generation_label(model_generation)
     if not _v2o_catalog_binding_is_well_formed(binding):
-        raise UnusableCheckpointError("This v2o checkpoint has no catalog binding.")
+        raise UnusableCheckpointError(f"This {label} checkpoint has no catalog binding.")
     path = Path(checkpoint_path).parent / V2O_CATALOG_FILE_NAME
     try:
         payload = path.read_bytes()
     except OSError as exc:
-        raise UnusableCheckpointError("This v2o checkpoint's catalog file is missing.") from exc
+        raise UnusableCheckpointError(
+            f"This {label} checkpoint's catalog file is missing."
+        ) from exc
     if len(payload) != binding["size"] or hashlib.sha256(payload).hexdigest() != binding["sha256"]:
         raise UnusableCheckpointError(
-            "This v2o checkpoint's catalog file does not match its manifest."
+            f"This {label} checkpoint's catalog file does not match its manifest."
         )
     try:
         return V2oCatalog.from_bytes(payload)
     except ValueError as exc:
         raise UnusableCheckpointError(
-            f"This v2o checkpoint's catalog file is damaged: {exc}."
+            f"This {label} checkpoint's catalog file is damaged: {exc}."
         ) from exc
 
 
@@ -5069,8 +5332,9 @@ _DAY_BOUNDARY_CHANGED_MESSAGE = (
 )
 
 
-def _rollover_phase_from_manifest(manifest: Mapping[str, Any], generation: str) -> int | None:
-    value = manifest.get(_rollover_phase_manifest_key(generation))
+def _rollover_phase_from_manifest(manifest: Mapping[str, Any]) -> int | None:
+    """The frozen rollover phase of an exact-timestamp checkpoint (v2o, v3o)."""
+    value = manifest.get(V2O_ROLLOVER_PHASE_MS_MANIFEST_KEY)
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, int):

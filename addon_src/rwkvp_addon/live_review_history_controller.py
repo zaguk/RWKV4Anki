@@ -7,6 +7,12 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from .live_retention_payload import live_retention_table_data
+from .live_review_comparison import (
+    FSRS_COMPARISON,
+    LiveComparisonResult,
+    live_comparison_label,
+    live_comparison_options,
+)
 from .live_review_history import (
     LIVE_REVIEW_SCHEDULING_LABELS,
     LiveReviewHistoryOverview,
@@ -35,6 +41,7 @@ SET_RECENT_PAGE_ACTION = "set-recent-page"
 SET_ALL_REVIEWS_PERIOD_ACTION = "set-all-reviews-period"
 SET_SCHEDULING_ACTION = "set-scheduling"
 SET_COMPARISON_ACTION = "set-comparison"
+SET_COMPARE_WITH_ACTION = "set-compare-with"
 
 
 class LiveReviewHistorySearchUnavailable(RuntimeError):
@@ -49,6 +56,7 @@ class _DerivedHistoryKey:
     scheduling: LiveReviewScheduling
     include_fsrs: bool
     recent_session_page_size: int
+    compare_with: str = FSRS_COMPARISON
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,6 +102,7 @@ class LiveReviewHistoryController(BaseWebDialogController):
             SET_ALL_REVIEWS_PERIOD_ACTION,
             SET_SCHEDULING_ACTION,
             SET_COMPARISON_ACTION,
+            SET_COMPARE_WITH_ACTION,
         }
     )
 
@@ -106,6 +115,7 @@ class LiveReviewHistoryController(BaseWebDialogController):
         is_dark: bool = False,
         recent_session_page_size: int = RECENT_SESSION_PAGE_SIZE,
         next_day_at_seconds: int | None = None,
+        comparison_generations: Iterable[str] = (),
     ) -> None:
         if not callable(search_card_ids):
             raise TypeError("search_card_ids must be callable")
@@ -158,6 +168,14 @@ class LiveReviewHistoryController(BaseWebDialogController):
         self._request_metrics: Callable[[], Any] | None = None
         self._active_session_key: str | None = None
         self._comparison_focus: str | None = None
+        # Compare with: FSRS's recorded forecasts, or a generation's cached ones.
+        # A generation's sessions are prepared once per snapshot by the dialog.
+        self._compare_with_options = live_comparison_options(comparison_generations)
+        self._compare_with = FSRS_COMPARISON
+        self._pending_compare_with: str | None = None
+        self._compare_with_focus = False
+        self._compared_sessions: dict[str, tuple[LiveReviewHistorySession, ...]] = {}
+        self._request_comparison: Callable[[str], Any] | None = None
 
     @property
     def overview(self) -> LiveReviewHistoryOverview:
@@ -215,6 +233,77 @@ class LiveReviewHistoryController(BaseWebDialogController):
     def recent_sessions_expanded(self) -> bool:
         return self._recent_sessions_expanded
 
+    @property
+    def compare_with(self) -> str:
+        """``"fsrs"`` or the generation whose forecasts fill the comparison column."""
+        return self._compare_with
+
+    @property
+    def compare_with_options(self) -> tuple[tuple[str, str], ...]:
+        return self._compare_with_options
+
+    @property
+    def pending_compare_with(self) -> str | None:
+        """A generation chosen in Compare with whose forecasts are still loading."""
+        return self._pending_compare_with
+
+    @property
+    def comparison_label(self) -> str:
+        return live_comparison_label(self._compare_with)
+
+    def attach_comparison_loader(self, loader: Callable[[str], Any]) -> None:
+        """The dialog prepares a generation's sessions, then calls finish_comparison."""
+        if not callable(loader):
+            raise TypeError("Live Review History comparison loader must be callable")
+        self._request_comparison = loader
+
+    def choose_compare_with(self, value: str) -> None:
+        """Show a Compare with choice; a generation not yet loaded goes to the dialog.
+
+        The page keeps the previous choice's tables until the dialog finishes
+        or cancels loading the generation's forecasts.
+        """
+        if value not in {option for option, _label in self._compare_with_options}:
+            raise ValueError(f"Compare with choice is not available: {value}")
+        if self._pending_compare_with is not None:
+            raise RuntimeError("A Compare with choice is still loading.")
+        self._compare_with_focus = True
+        if value == FSRS_COMPARISON or value in self._compared_sessions:
+            self._select_compare_with(value)
+            self._request_rerender()
+            return
+        if self._request_comparison is None:
+            raise RuntimeError("Live Review History controller has no comparison loader")
+        self._pending_compare_with = value
+        self._request_comparison(value)
+
+    def finish_comparison(self, result: LiveComparisonResult) -> bool:
+        """Show a loaded generation, unless the snapshot or choice changed meanwhile."""
+        if (
+            result.overview is not self._overview
+            or result.generation != self._pending_compare_with
+        ):
+            return False
+        self._pending_compare_with = None
+        self._compared_sessions[result.generation] = result.sessions
+        self._select_compare_with(result.generation)
+        self._request_rerender()
+        return True
+
+    def cancel_comparison(self, generation: str) -> bool:
+        """Return Compare with to the shown choice after a failed or declined load."""
+        if generation != self._pending_compare_with:
+            return False
+        self._pending_compare_with = None
+        self._compare_with_focus = True
+        self._request_rerender()
+        return True
+
+    def _select_compare_with(self, value: str) -> None:
+        if value != self._compare_with:
+            self._compare_with = value
+            self._invalidate_derived_cache()
+
     def attach_rerender(self, rerender: Callable[[], Any]) -> None:
         if not callable(rerender):
             raise TypeError("Live Review History rerender callback must be callable")
@@ -263,13 +352,14 @@ class LiveReviewHistoryController(BaseWebDialogController):
                 retention_table_data=live_retention_table_data(
                     summary, include_fsrs=self.include_fsrs, include_rmse_bins=True,
                     include_auc=True, rmse_message=message,
+                    comparison_label=self.comparison_label,
                 ),
             )
         if session_summary is not None:
             assert request.session_index is not None
             self._session_metrics_cache[request.session_index] = live_retention_table_data(
                 session_summary, include_fsrs=self.include_fsrs, include_rmse_bins=True,
-                include_auc=True, rmse_message=message,
+                include_auc=True, rmse_message=message, comparison_label=self.comparison_label,
             )
         self._request_rerender()
         return True
@@ -310,6 +400,10 @@ class LiveReviewHistoryController(BaseWebDialogController):
         valid_filters = {ALL_DECK_FILTER, *self._deck_labels}
         if self._selected_deck_filter not in valid_filters:
             self._selected_deck_filter = ALL_DECK_FILTER
+        # A generation's forecasts belong to the snapshot they were paired with.
+        self._compared_sessions.clear()
+        self._compare_with = FSRS_COMPARISON
+        self._pending_compare_with = None
         self._invalidate_derived_cache()
         self._reset_recent_sessions_view()
 
@@ -332,6 +426,7 @@ class LiveReviewHistoryController(BaseWebDialogController):
                 live_retention_table_data(
                     display.summary, include_fsrs=self.include_fsrs, include_rmse_bins=True,
                     include_auc=True, rmse_message=self._metrics_message,
+                    comparison_label=self.comparison_label,
                 ) if self.log_loss and (derived.key, self._selected_review_period)
                 not in self._metrics_cache else display.retention_table_data
             ),
@@ -351,10 +446,15 @@ class LiveReviewHistoryController(BaseWebDialogController):
             log_loss=self.log_loss,
             active_session_key=self._active_session_key,
             comparison_focus=self._comparison_focus,
+            compare_with_options=self._compare_with_options,
+            compare_with=self._compare_with,
+            compare_with_focus=self._compare_with_focus,
+            comparison_label=self.comparison_label,
         )
         self._recent_page_focus = None
         self._review_period_focus = False
         self._scheduling_focus = False
+        self._compare_with_focus = False
         self._restore_scroll_y = None
         self._comparison_focus = None
         return rendered
@@ -451,6 +551,19 @@ class LiveReviewHistoryController(BaseWebDialogController):
             self._request_rerender()
             return {"updated": True}
 
+        if command.action == SET_COMPARE_WITH_ACTION:
+            value, scroll_y, search_input = _compare_with_values(
+                command.payload, {value for value, _label in self._compare_with_options},
+            )
+            if self._pending_compare_with is not None:
+                raise BridgePayloadError("A Compare with choice is still loading.")
+            self._search_input = search_input
+            self._recent_page_focus = None
+            self._review_period_focus = False
+            self._restore_scroll_y = scroll_y
+            self.choose_compare_with(value)
+            return {"updated": True}
+
         raise BridgePayloadError(f"Unhandled Live Review History action: {command.action}")
 
     def filtered_sessions(self) -> tuple[LiveReviewHistorySession, ...]:
@@ -458,7 +571,12 @@ class LiveReviewHistoryController(BaseWebDialogController):
 
     def _filter_sessions(self) -> tuple[LiveReviewHistorySession, ...]:
         sessions: list[LiveReviewHistorySession] = []
-        for session in self.overview.sessions:
+        source = (
+            self.overview.sessions
+            if self._compare_with == FSRS_COMPARISON
+            else self._compared_sessions[self._compare_with]
+        )
+        for session in source:
             if not matches_deck_filter(
                 self._selected_deck_filter,
                 deck_filter_value(session),
@@ -483,6 +601,7 @@ class LiveReviewHistoryController(BaseWebDialogController):
             scheduling=self._selected_scheduling,
             include_fsrs=self._include_fsrs,
             recent_session_page_size=self.recent_session_page_size,
+            compare_with=self._compare_with,
         )
         cached = self._derived_cache
         if cached is not None and cached.key == key:
@@ -508,6 +627,7 @@ class LiveReviewHistoryController(BaseWebDialogController):
                 include_fsrs=self._include_fsrs,
                 include_rmse_bins=True,
                 include_auc=True,
+                comparison_label=self.comparison_label,
             ),
         )
         self._derived_cache = derived
@@ -553,6 +673,7 @@ class LiveReviewHistoryController(BaseWebDialogController):
                 include_fsrs=self._include_fsrs,
                 include_rmse_bins=True,
                 include_auc=True,
+                comparison_label=self.comparison_label,
             ),
         )
         self._all_reviews_display_cache[key] = display
@@ -757,6 +878,25 @@ def _scroll_y_value(value: Any, *, label: str) -> float:
     ):
         raise BridgePayloadError(f"{label} window position must be non-negative.")
     return float(scroll_y)
+
+
+def _compare_with_values(
+    payload: Mapping[str, Any], allowed: set[str],
+) -> tuple[str, float, str]:
+    if set(payload) != {"compare_with", "scroll_y", "search_query"}:
+        raise BridgePayloadError(
+            "Compare with requires a choice, window position and search text."
+        )
+    value = payload["compare_with"]
+    if not isinstance(value, str) or not isinstance(payload["search_query"], str):
+        raise BridgePayloadError("Compare with choice and search must be text.")
+    if value not in allowed:
+        raise BridgePayloadError("Compare with choice is not available.")
+    return (
+        value,
+        _scroll_y_value(payload["scroll_y"], label="Compare with"),
+        payload["search_query"],
+    )
 
 
 def _scheduling_values(payload: Mapping[str, Any]) -> tuple[LiveReviewScheduling, float, str]:

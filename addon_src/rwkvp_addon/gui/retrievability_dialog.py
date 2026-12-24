@@ -7,7 +7,7 @@ import time
 from aqt import mw
 
 from ..addon_config import addon_config_for_mw, calculate_forgetting_curves
-from ..anki_api import ACTIVE_CARD_SEARCH, find_cards
+from ..anki_api import ACTIVE_CARD_SEARCH, deck_retention_by_card, find_cards
 from ..checkpoint_progress import update_checkpoint_collection_data
 from ..dataset_export import (
     ensure_checkpoint_ready_from_load,
@@ -19,12 +19,14 @@ from ..retrievability import (
     CardPrediction,
     predict_card_retrievability,
     predict_curve_retrievability,
+    with_desired_retention,
 )
 from ..retrievability_controller import RetrievabilityController, format_local_timestamp
 from ..review_rows import checkpoint_scope_cards_for_card_ids
 from ..runtime import manager_for_mw, store_for_mw
 from ..rwkv_modes import RetrievabilityMode
 from ..rwkv_processing import predict_many_batched
+from ..same_day_retention import saved_same_day_retentions
 from ..vendor_bootstrap import require_rwkv_probability
 from .checkpoint_failure import handle_checkpoint_failure
 from .common import ProgressStage, run_with_progress_stages
@@ -122,6 +124,7 @@ class RetrievabilityDialog(WebDialogHost):
 
         store = store_for_mw(mw)
         manager = manager_for_mw(mw)
+        same_day_by_deck = saved_same_day_retentions(store.settings())
 
         def collect_op(col, progress, _previous):
             review_load = load_review_data_for_checkpoint(
@@ -133,10 +136,18 @@ class RetrievabilityDialog(WebDialogHost):
             )
             update_checkpoint_collection_data(progress, "Finding cards")
             card_ids = find_cards(col, effective_search)
-            return review_load, card_ids
+            # Each card's row of the DR table a Live Session starts with (its own
+            # deck's DR in Anki and saved Same-day DR), to mark the cards below.
+            update_checkpoint_collection_data(progress, "Reading desired retention")
+            desired_by_card = deck_retention_by_card(
+                col,
+                card_ids,
+                same_day_by_deck=same_day_by_deck,
+            )
+            return review_load, card_ids, desired_by_card
 
         def predict_op(_col, progress, previous):
-            review_load, card_ids = previous
+            review_load, card_ids, desired_by_card = previous
             if self.mode == RetrievabilityMode.FORGETTING_CURVE:
                 readiness = ensure_checkpoint_ready_from_load(
                     manager,
@@ -144,12 +155,15 @@ class RetrievabilityDialog(WebDialogHost):
                     progress,
                 )
                 review_data = readiness.review_data
-                return predict_curve_retrievability(
-                    card_ids=card_ids,
-                    review_data=review_data,
-                    target_timestamp_seconds=effective_target_seconds,
-                    curves_by_card=manager.latest_curves_for_cards(card_ids),
-                    curve_predictor=require_rwkv_probability(),
+                return with_desired_retention(
+                    predict_curve_retrievability(
+                        card_ids=card_ids,
+                        review_data=review_data,
+                        target_timestamp_seconds=effective_target_seconds,
+                        curves_by_card=manager.latest_curves_for_cards(card_ids),
+                        curve_predictor=require_rwkv_probability(),
+                    ),
+                    desired_by_card,
                 )
 
             readiness, runtime = open_checkpoint_runtime_from_load(
@@ -163,12 +177,15 @@ class RetrievabilityDialog(WebDialogHost):
                 predictions_only=True,
             )
             try:
-                return self._predict_immediate_retrievability(
-                    card_ids,
-                    readiness.review_data,
-                    effective_target_seconds,
-                    progress,
-                    runtime,
+                return with_desired_retention(
+                    self._predict_immediate_retrievability(
+                        card_ids,
+                        readiness.review_data,
+                        effective_target_seconds,
+                        progress,
+                        runtime,
+                    ),
+                    desired_by_card,
                 )
             finally:
                 runtime.close()

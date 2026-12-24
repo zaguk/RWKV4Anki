@@ -16,13 +16,14 @@ from tempfile import TemporaryDirectory
 from types import MappingProxyType
 from typing import Any
 
-from .checkpoint_storage import (
-    ensure_rust_checkpoint_disk_space,
-    estimate_rust_checkpoint_storage,
-    rust_checkpoint_identity_counts,
-)
+from .checkpoint_storage import ensure_rust_checkpoint_disk_space, rust_checkpoint_identity_counts
 from .metrics import EvaluationScope, MetricResult, calculate_aligned_scoped_metrics
-from .model_generation import MODEL_GENERATIONS, model_generation_uses_v5o
+from .model_generation import (
+    MODEL_GENERATIONS,
+    history_generation_for_model_generation,
+    model_generation_label,
+    model_generation_uses_raw_collection,
+)
 from .progress import ProgressReporter
 from .review_rows import ReviewData, prediction_rows_for_card_ids
 from .runtime_inputs import RuntimeInputContext, input_context_for_generation
@@ -40,9 +41,8 @@ from .rwkv_processing import (
     runtime_process_many_input,
 )
 from .rwkv_runtime_resources import release_runtime_resources
-from .v2o_inputs import V2oInputContext
+from .v2o_inputs import V2oInputContext, exact_i64
 from .v2o_runtime import rebuild_v2o_collection
-from .v5o_review_rows import V5oInputContext, exact_i64
 
 PRECISION_COMPARISON_REPETITIONS = 5
 _PRECISIONS = ("fp32", "fp16")
@@ -76,6 +76,8 @@ class StatePrecisionMeasurement:
     all_review_count: int = 0
     recent_metrics: MetricResult = MetricResult(None, None)
     recent_review_count: int = 0
+    # v3o's creation-block tensors, which FP16 halves as well (0 without blocks).
+    block_state_bytes: int = 0
 
     @property
     def average_prediction_seconds(self) -> float:
@@ -128,7 +130,9 @@ def state_precision_comparison_plan(
         raise ValueError("Precision comparison requires complete chronological review history.")
     if model_generation not in MODEL_GENERATIONS:
         raise ValueError("Unsupported RWKV generation for precision comparison.")
-    if review_data.history_generation != model_generation:
+    if review_data.history_generation != history_generation_for_model_generation(
+        model_generation
+    ):
         raise ValueError("Precision comparison history belongs to a different generation.")
     target = exact_i64(target_timestamp_ms, "target_timestamp_ms")
     if review_data.rows:
@@ -140,12 +144,6 @@ def state_precision_comparison_plan(
         queries = [
             {"card_id": card_id, "target_timestamp_ms": target}
             for card_id in current_processed if context.prediction_available(card_id)
-        ]
-    elif isinstance(context, V5oInputContext):
-        queries = [
-            {"card_id": card_id, "target_timestamp_ms": target,
-             "rollover_phase_ms": context.rollover_phase_ms}
-            for card_id in current_processed
         ]
     else:
         queries = prediction_rows_for_card_ids(
@@ -201,12 +199,6 @@ def run_state_precision_comparison(
                     raise RuntimeError("RWKV runtime did not honor the requested state precision.")
                 _require_gpu_mode(runtime, plan.process_many_mode, "process")
                 progress.check_cancelled()
-                if isinstance(plan.input_context, V5oInputContext):
-                    runtime.rebuild_retained_history(
-                        [], cards=plan.input_context.catalog_rows(),
-                        rollover_phase_ms=plan.input_context.rollover_phase_ms,
-                        mode=plan.process_many_mode,
-                    )
                 started = clock()
                 predictions = _build_state(runtime, plan, progress, precision)
                 # Materialize deferred process state before stopping the timer.
@@ -215,11 +207,13 @@ def run_state_precision_comparison(
                 state_seconds = max(0.0, clock() - started)
                 progress.check_cancelled()
                 storage = runtime.state_storage_info()
-                canonical_bytes, card_note_bytes = _storage_bytes(storage, precision)
+                canonical_bytes, card_note_bytes, block_bytes = _storage_bytes(
+                    storage, precision,
+                )
                 progress.update(len(plan.rows), len(plan.rows),
                                 f"{precision.upper()}: measuring checkpoint size")
                 path = Path(directory) / "state.bin"
-                _check_checkpoint_space(runtime, plan.rows, path, canonical_bytes=canonical_bytes)
+                _check_checkpoint_space(runtime, plan.rows, path)
                 runtime.save_checkpoint(path)
                 checkpoint_bytes = path.stat().st_size
                 progress.check_cancelled()
@@ -229,6 +223,7 @@ def run_state_precision_comparison(
                     checkpoint_bytes=checkpoint_bytes, canonical_state_bytes=canonical_bytes,
                     card_note_state_bytes=card_note_bytes,
                     prediction_durations_seconds=durations, query_card_count=len(plan.query_rows),
+                    block_state_bytes=block_bytes,
                 ), predictions))
             finally:
                 if runtime is not None:
@@ -357,29 +352,37 @@ def _require_gpu_mode(runtime, mode: str, operation: str) -> None:
         )
 
 
-def _storage_bytes(storage: Mapping[str, Any], precision: str) -> tuple[int, int]:
+# RWKV-SRS's state streams, in its order; v3o adds creation blocks after notes
+# (v3o goal §3). It names them in ``streams``; the five are the default.
+_STATE_STREAMS = ("card", "deck", "note", "preset", "collection")
+_KNOWN_STATE_STREAMS = frozenset({
+    _STATE_STREAMS,
+    ("card", "deck", "note", "block", "preset", "collection"),
+})
+
+
+def _storage_bytes(storage: Mapping[str, Any], precision: str) -> tuple[int, int, int]:
+    """All state tensors, the card and note tensors, the block tensors (v3o)."""
+
     if storage.get("state_precision") != precision:
         raise RuntimeError("RWKV storage metadata disagrees with the requested precision.")
-    # Native stream order is card, deck, note, preset, collection. These are
-    # canonical payloads only, not process RSS or prediction GPU mirror sizes.
+    # Canonical payloads only, not process RSS or prediction GPU mirror sizes.
     payload = tuple(storage["payload_bytes"])
-    if len(payload) != 5 or any(type(value) is not int or value < 0 for value in payload):
+    streams = tuple(storage.get("streams", _STATE_STREAMS))
+    if (
+        streams not in _KNOWN_STATE_STREAMS
+        or len(payload) != len(streams)
+        or any(type(value) is not int or value < 0 for value in payload)
+    ):
         raise RuntimeError("RWKV returned invalid canonical state storage sizes.")
-    return sum(payload), payload[0] + payload[2]
+    by_stream = dict(zip(streams, payload, strict=True))
+    return sum(payload), by_stream["card"] + by_stream["note"], by_stream.get("block", 0)
 
 
-def _check_checkpoint_space(runtime, rows, path: Path, *, canonical_bytes: int) -> None:
+def _check_checkpoint_space(runtime, rows, path: Path) -> None:
     expected = getattr(runtime, "expected_checkpoint_size", None)
     expected_bytes = None
-    if getattr(runtime, "model_version", None) == "v5o":
-        # Native API 76's facade exposes this method for v5o, but the native
-        # estimator remains v1-only. Preserve the conservative full-FP32
-        # estimate, never below the actually measured tensor payload. The
-        # standard free-space margin is applied by the guard below; actual
-        # serialized bytes (including v5o compact metadata) are measured later.
-        estimate = estimate_rust_checkpoint_storage(rows)
-        expected_bytes = max(estimate.estimated_checkpoint_bytes, canonical_bytes)
-    elif callable(expected):
+    if callable(expected):
         counts = rust_checkpoint_identity_counts(rows)
         expected_bytes = int(expected(**counts.as_kwargs()))
     ensure_rust_checkpoint_disk_space(rows, path, expected_checkpoint_bytes=expected_bytes)
@@ -418,11 +421,10 @@ def _validate_plan(plan: StatePrecisionComparisonPlan) -> None:
         type(plan.predict_batch_size) is not int or plan.predict_batch_size <= 0
     ):
         raise ValueError("Prediction batch size must be a positive integer or Automatic.")
-    if model_generation_uses_v5o(plan.model_generation) and (
-        plan.calculate_curves or not isinstance(plan.input_context, V5oInputContext)
-    ):
-        raise ValueError("v5o precision comparison requires retained history and no curves.")
-    if plan.model_generation == "v2o" and (
+    if model_generation_uses_raw_collection(plan.model_generation) and (
         plan.calculate_curves or not isinstance(plan.input_context, V2oInputContext)
     ):
-        raise ValueError("v2o precision comparison requires raw-collection history and no curves.")
+        raise ValueError(
+            f"{model_generation_label(plan.model_generation)} precision comparison requires "
+            "raw-collection history and no curves."
+        )

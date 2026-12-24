@@ -151,31 +151,52 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_NOTES: |
-            ## v2o: a new model generation, now the default
+            ## v3o: a new model generation, now the default
 
-            v2o is a new RWKV model generation trained for this project. New installations start on it. An existing installation keeps the generation it already uses; you can switch in Settings → Advanced → RWKV Generation, and Compare Generations there tests the generations on your own reviews.
+            v3o is a new generation of the RWKV model, and new installations start on it. If you already use RWKV4Anki, you keep the generation you have. To switch to v3o, choose it in Settings → Advanced → RWKV Generation, then build its checkpoint from RWKV → Manage Checkpoint. Compare Generations, next to that setting, shows which generation predicts your own reviews best.
 
-            - **It predicts for the moment a review starts.** Anki records when you answered a card. v2o works out when the card was shown, as that time minus the answer time, and predicts recall for that moment. v1 was trained on the time of the answer.
-            - **More inputs.** v2o uses additional information about each review.
-            - **No forgetting curve.** v2o predicts recall at the time of a review only: RWKV Immediate, including Live Sessions. RWKV Forgetting Curve features and Behavior Lab still use v1.
-            - **More accurate.** v2o and v1 were compared on the last 1,000 users of the dataset, whom v2o was not trained on, with both predicting for the start of each review and counting only cards that had not been deleted. v2o's LogLoss was 1.44% lower overall, and v2o was the better model for 96.3% of those users. The gain comes from the new inputs and from training on more users.
+            v3o is more accurate than v2o and v1. For a fair comparison, we took a version of each that was trained on 5,000 users, and tested all three on the same reviews from 5,000 others:
 
-            Each generation has its own checkpoint, so build one from RWKV → Manage Checkpoint the first time you use v2o. v2o cannot predict a card until that card has a learning review; a card imported together with its scheduling may have none, and is left out of Live Sessions until it is learned again.
+            | Generation | LogLoss | RMSE(bins) | AUC |
+            | --- | --- | --- | --- |
+            | **v3o** | **0.2745** | **0.0198** | **0.8385** |
+            | v2o | 0.2762 | 0.0206 | 0.8356 |
+            | v1 | 0.2789 | 0.0215 | 0.8314 |
 
-            ## v5o is deprecated
+            LogLoss and RMSE(bins) measure prediction error, so lower is better. For AUC, higher is better. v3o's LogLoss was 0.6% lower than v2o's and 1.6% lower than v1's. v3o was better than v2o for 86% of those users. It helps most with long histories: v3o was better for 98.6% of users with more than 100,000 reviews.
 
-            v5o (the v5o-a model) stays selectable for now and will be removed in a future release. v2o is its replacement.
+            The v2o and v3o you get were trained on far more users than these versions, which lowered their LogLoss by about another 0.35%.
 
-            ## Other changes
+            v3o differs from v2o in three ways, which we tested one at a time:
 
-            - **Live Session limits can count cards.** A Reviews/Cards switch in Live Session setup makes Minimum and Maximum count distinct cards instead of reviews, so a card that comes back in the same session counts once.
-            - **Generate Filtered Deck no longer picks cards it cannot use.** Anki never moves a card that is buried or already in another filtered deck into a new filtered deck. Such cards were still picked, so the deck came up short and its name and expected retrievability counted cards that never arrived. They are now left out, and the result says how many and why.
-            - **macOS: Anki's Preferences work again.** In v0.1.2, Anki → Preferences… and Cmd+, opened RWKV Settings, and the RWKV menu had no Settings item. Both are back where they belong. Thank you to @lysander8cha, who found the cause and fixed it in #2.
-            - **Calibration Graph and UM+** can show interday reviews, same-day reviews, or both.
-            - **Card Info** says when a card's reviews changed after predictions were loaded, instead of showing an outdated value.
-            - **Settings** shows the installed RWKV4Anki version.
+            - **Interleaved streams.** RWKV keeps separate streams of memory for your cards, notes, decks, presets and whole collection. v2o finishes one stream before it starts the next. v3o goes back and forth between them, one layer at a time, so each stream can build on what the others have found. This lowered LogLoss by 0.16%. Thank you to Expertium, whose [rwkv-anki-autoresearch](https://github.com/Expertium/rwkv-anki-autoresearch) project [introduced this design](https://github.com/Expertium/rwkv-anki-autoresearch/commit/6b03026e495317750990f9cda9455c2f73b2bd39).
+            - **Sequential training.** v2o learned from shuffled pieces of review histories, and its memory was blank at the start of each piece. v3o learned from each user's reviews in order and kept its memory from one piece to the next. That's also how RWKV works in Anki, where its memory carries through your whole review history. This lowered LogLoss by another 0.28%, and by more for longer histories.
+            - **A new stream for cards made together.** Cards made in one sitting are often about the same thing. RWKV can't read your cards, so v3o uses this as a weak proxy for their content: how well you remember some of them helps it predict the others. This lowered LogLoss by another 0.17%.
 
-            Every platform bundle includes the two v1 models, the two v2o weight sets and v5o-a, with the pinned RWKV-SRS v0.1.2 runtime; no separate download is needed in Anki. Download the .ankiaddon matching your operating system and CPU architecture, install it through Anki's Add-ons window, and restart Anki. Keep normal collection backups.
+            Like v2o, v3o gives immediate predictions only. RWKV Forgetting Curve features still use v1.
+
+            ## New
+
+            - **∞ in Live Session.** If you limit a session by cards, it can now go past Maximum cards and continue until the cards you've reviewed in it have no same-day reviews left. No new cards are added. It's on by default; untick ∞ to stop at the maximum.
+            - **☀ next to Additional Anki search.** This search limits which cards a Live Session or filtered deck can use. With ☀ ticked, cards you've already reviewed today are included too, whether or not they match the search. It's on by default; untick ☀ to leave out today's cards that don't match.
+            - **Same-day DR is remembered.** Each deck keeps the same-day desired retention you set for it in Live Session or Generate Filtered Deck.
+            - **See which cards are below your desired retention.** Average Retrievability marks them with stripes in the graph. Click the Below DR count to open them in the Browser.
+            - **Compare Live Sessions with other generations.** Live Review History can now compare RWKV's predictions with those of another RWKV generation, not only with FSRS. It can also show today's reviews on their own.
+            - **GPU Details.** This new window (Settings → General → Performance) shows your graphics card, its driver, and whether RWKV used it for the latest predictions. If you report a problem, please copy these details into your report.
+
+            ## Fixed
+
+            - **Wrong predictions on some GPUs.** With GPU (Full FP16), the default prediction mode, some GPUs could give most cards the same wrong retrievability. The likely cause is graphics drivers changing the order of the math. FP16 is fast, but it can't hold numbers above 65,504, so RWKV made its numbers smaller before squaring them. On paper the order doesn't matter, so a driver may square first to save time. The result could then be too large for FP16, and RWKV gave every affected card the same prediction. These steps now use FP32, where either order works. RWKV also compares some of the GPU's predictions with the CPU's as it runs, and switches fully to FP32 if they don't match.
+            - **Live Session.** In rare situations, cards could come up slightly out of order or Undo could behave unexpectedly. These issues are resolved.
+
+            ## Removed
+
+            - **v5o,** as announced in v0.1.3. If you used it, RWKV4Anki switches to v3o; build a v3o checkpoint from RWKV → Manage Checkpoint. Your v5o checkpoints are deleted to free disk space.
+            - **Adaptive Desired Retention** (Settings → Experimental). Decks that used it now use the desired retentions shown in the Live Session and Generate Filtered Deck windows.
+
+            Your v1 and v2o checkpoints keep working after the update, without a rebuild.
+
+            To install, download the .ankiaddon file for your operating system and processor, install it from Anki's Add-ons window, and restart Anki. All models are included. Keep regular backups of your collection.
         run: >-
           gh release create "${{ github.ref_name }}"
           qualified-release/release-assets/*.ankiaddon

@@ -1,20 +1,37 @@
 from __future__ import annotations
 
-from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 
 V1_MODEL_GENERATION = "v1"
 V2O_MODEL_GENERATION = "v2o"
-V5O_MODEL_GENERATION = "v5o"
+V3O_MODEL_GENERATION = "v3o"
 # Fallback for unknown, retired or legacy values: it stays v1 so a stale value can
-# never silently select a model whose state the profile does not have.
+# never silently select a model whose state the profile does not have. A removed
+# generation is the exception: see REMOVED_MODEL_GENERATIONS.
 DEFAULT_MODEL_GENERATION = V1_MODEL_GENERATION
-# Fresh installations start on v2o (user decision D2 of the v2o goal). Existing
-# configurations keep their saved generation; see addon_config.
-FRESH_INSTALL_MODEL_GENERATION = V2O_MODEL_GENERATION
-# Display order: v1, v2o, v5o.
-MODEL_GENERATIONS = (V1_MODEL_GENERATION, V2O_MODEL_GENERATION, V5O_MODEL_GENERATION)
+# Fresh installations start on v3o (user decision D31 of the v3o goal; v2o until
+# then). Existing installations keep the generation they were using; see
+# addon_config. config.json names the same generation and its default model; a
+# test keeps the two in step.
+FRESH_INSTALL_MODEL_GENERATION = V3O_MODEL_GENERATION
+# Display order: v1, v2o, v3o.
+MODEL_GENERATIONS = (
+    V1_MODEL_GENERATION,
+    V2O_MODEL_GENERATION,
+    V3O_MODEL_GENERATION,
+)
+# Generations the add-on no longer has, by every name a saved setting may give
+# them, with the folder their checkpoints used. A saved setting naming one selects
+# FRESH_INSTALL_MODEL_GENERATION, so that one constant decides where their users
+# go (user decision, 2026-12-10, when v5o was removed). Their state is never read;
+# generation_removal deletes it.
+V5O_REMOVED_MODEL_GENERATION = "v5o"
+REMOVED_MODEL_GENERATIONS = {
+    "v5o": V5O_REMOVED_MODEL_GENERATION,
+    "v5": V5O_REMOVED_MODEL_GENERATION,
+}
+REMOVED_MODEL_GENERATION_STORAGE_SUBDIRECTORIES = {V5O_REMOVED_MODEL_GENERATION: "v5"}
 
 
 @dataclass(frozen=True)
@@ -23,11 +40,9 @@ class ModelGenerationCapabilities:
 
     ``exact_timestamps``: integer-millisecond query/answer/Live clocks with a
     durable rollover phase. ``raw_collection``: RWKV-SRS derives every input from
-    raw revlog rows plus an incrementally updated card/deck catalog (v2o).
-    ``retained_catalog``: an immutable retained catalog whose changes require an
-    atomic full reconstruction (v5o). ``deprecated``: the generation still works
-    and will be removed in a future release. Every place that offers it as a
-    choice says so, and Guided Setup offers it only to someone already using it.
+    raw revlog rows plus an incrementally updated card/deck catalog (v2o and
+    v3o, which share one path in the add-on: v3o goal D6; what differs between
+    them is in ``raw_collection.RAW_COLLECTION_MODELS``).
     """
 
     label: str
@@ -36,11 +51,9 @@ class ModelGenerationCapabilities:
     deleted_card_history: bool = True
     exact_timestamps: bool = False
     raw_collection: bool = False
-    retained_catalog: bool = False
     behavior_lab: bool = False
     review_tail_context: bool = False
     filtered_review_normalization: bool = True
-    deprecated: bool = False
 
 
 # One compatibility policy for settings and cross-generation evaluation. Native
@@ -60,12 +73,14 @@ MODEL_GENERATION_CAPABILITIES = {
         raw_collection=True,
         filtered_review_normalization=False,
     ),
-    V5O_MODEL_GENERATION: ModelGenerationCapabilities(
-        "v5o",
-        "v5",
+    # v2o's inputs and capabilities plus a stream of creation blocks, which
+    # RWKV-SRS derives from the cards table itself (v3o goal D9, D11).
+    V3O_MODEL_GENERATION: ModelGenerationCapabilities(
+        "v3o",
+        "v3o",
         exact_timestamps=True,
-        retained_catalog=True,
-        deprecated=True,
+        raw_collection=True,
+        filtered_review_normalization=False,
     ),
 }
 
@@ -113,29 +128,44 @@ def compatible_evaluation_generations(
     )
 
 
+def removed_model_generation(value: Any) -> str | None:
+    """The removed generation a saved value names (``"v5o"`` for v5o or v5), else None."""
+
+    return REMOVED_MODEL_GENERATIONS.get(str(value or "").strip().casefold())
+
+
 def normalize_model_generation(value: Any) -> str:
     """Return the canonical internal RWKV model generation.
 
-    ``v2`` and ``v5`` are accepted as hand-edited-config aliases; persisted
-    configuration uses RWKV-SRS's public ``v2o``/``v5o`` names. Unknown values
+    ``v2`` and ``v3`` are accepted as hand-edited-config aliases; persisted
+    configuration uses RWKV-SRS's public ``v2o``/``v3o`` names. A removed
+    generation selects the one fresh installations start on. Unknown values
     retain the safe, release-compatible v1 default. A stored configuration of the
     retired, unrelated earlier v2o is recognized by its model ID in addon_config.
     """
 
     normalized = str(value or "").strip().casefold()
-    if normalized in {"v5", V5O_MODEL_GENERATION}:
-        return V5O_MODEL_GENERATION
     if normalized in {"v2", V2O_MODEL_GENERATION}:
         return V2O_MODEL_GENERATION
+    if normalized in {"v3", V3O_MODEL_GENERATION}:
+        return V3O_MODEL_GENERATION
+    if removed_model_generation(normalized) is not None:
+        return FRESH_INSTALL_MODEL_GENERATION
     return V1_MODEL_GENERATION
 
 
-def model_generation_uses_v5o(value: Any) -> bool:
-    return normalize_model_generation(value) == V5O_MODEL_GENERATION
-
-
 def model_generation_uses_v2o(value: Any) -> bool:
+    """v2o alone, never v3o: for rules that are about v2o's own history.
+
+    Code that means "RWKV-SRS derives the inputs from the raw collection" asks
+    ``model_generation_uses_raw_collection`` (v3o goal D6).
+    """
+
     return normalize_model_generation(value) == V2O_MODEL_GENERATION
+
+
+def model_generation_uses_v3o(value: Any) -> bool:
+    return normalize_model_generation(value) == V3O_MODEL_GENERATION
 
 
 def model_generation_uses_exact_timestamps(value: Any) -> bool:
@@ -146,8 +176,15 @@ def model_generation_uses_raw_collection(value: Any) -> bool:
     return model_generation_capabilities(value).raw_collection
 
 
-def model_generation_uses_retained_catalog(value: Any) -> bool:
-    return model_generation_capabilities(value).retained_catalog
+def history_generation_for_model_generation(value: Any) -> str:
+    """The review-history format a generation reads (``ReviewData.history_generation``).
+
+    v3o reads v2o's rows, so both load v2o's format (v3o goal D21); v1 reads
+    its own.
+    """
+
+    generation = normalize_model_generation(value)
+    return V2O_MODEL_GENERATION if model_generation_uses_raw_collection(generation) else generation
 
 
 def model_generation_supports_curves(value: Any) -> bool:
@@ -170,75 +207,21 @@ def model_generation_label(value: Any) -> str:
     return model_generation_capabilities(value).label
 
 
-def model_generation_is_deprecated(value: Any) -> bool:
-    return model_generation_capabilities(value).deprecated
-
-
-def generations_offered_for_comparison(
-    generations: Iterable[Any], *, in_use: Iterable[Any]
-) -> tuple[str, ...]:
-    """The generations a comparison or Guided Setup offers, in the given order.
-
-    A deprecated generation is among them only when it is one of ``in_use``:
-    the generation someone already uses or has selected. Comparisons present a
-    winner, so otherwise they would point other people at it.
-    """
-
-    used = {normalize_model_generation(value) for value in in_use}
-    return tuple(
-        generation
-        for generation in generations
-        if not model_generation_is_deprecated(generation)
-        or normalize_model_generation(generation) in used
-    )
-
-
-def model_generation_choice_label(value: Any) -> str:
-    """The label wherever a generation is offered as a choice or a candidate.
-
-    Messages about a generation keep ``model_generation_label``.
-    """
-
-    capabilities = model_generation_capabilities(value)
-    return f"{capabilities.label} (deprecated)" if capabilities.deprecated else capabilities.label
-
-
-def model_generation_deprecation_notice(value: Any, *, in_settings: bool = False) -> str | None:
-    """What someone using a deprecated generation needs to know; None for the others.
-
-    The replacement named is the generation fresh installations start on.
-    ``in_settings`` is the note under the RWKV Generation setting itself, which
-    need not say where that setting is.
-    """
-
-    capabilities = model_generation_capabilities(value)
-    if not capabilities.deprecated:
-        return None
-    replacement = model_generation_label(FRESH_INSTALL_MODEL_GENERATION)
-    where = "here" if in_settings else "under RWKV > Settings > Advanced > RWKV Generation"
-    return (
-        f"RWKV {capabilities.label} is deprecated and will be removed in a future release. "
-        f"It keeps working until then. To switch, choose {replacement} {where}. "
-        f"{replacement} uses its own checkpoint, which has to be built once from your "
-        "review history."
-    )
-
-
 __all__ = [
     "DEFAULT_MODEL_GENERATION",
     "FRESH_INSTALL_MODEL_GENERATION",
     "MODEL_GENERATIONS",
     "MODEL_GENERATION_CAPABILITIES",
     "ModelGenerationCapabilities",
+    "REMOVED_MODEL_GENERATIONS",
+    "REMOVED_MODEL_GENERATION_STORAGE_SUBDIRECTORIES",
     "V1_MODEL_GENERATION",
     "V2O_MODEL_GENERATION",
-    "V5O_MODEL_GENERATION",
-    "generations_offered_for_comparison",
+    "V3O_MODEL_GENERATION",
+    "V5O_REMOVED_MODEL_GENERATION",
+    "history_generation_for_model_generation",
     "model_generation_label",
     "model_generation_capabilities",
-    "model_generation_choice_label",
-    "model_generation_deprecation_notice",
-    "model_generation_is_deprecated",
     "model_generation_evaluation_incompatibility",
     "compatible_evaluation_generations",
     "model_generation_supports_behavior_lab",
@@ -247,8 +230,8 @@ __all__ = [
     "model_generation_supports_review_tail_context",
     "model_generation_uses_exact_timestamps",
     "model_generation_uses_raw_collection",
-    "model_generation_uses_retained_catalog",
     "model_generation_uses_v2o",
-    "model_generation_uses_v5o",
+    "model_generation_uses_v3o",
     "normalize_model_generation",
+    "removed_model_generation",
 ]

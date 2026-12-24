@@ -5,7 +5,7 @@ from dataclasses import asdict
 from datetime import datetime
 
 from .live_retention_payload import live_retention_table_data, metric_cells, retention_cells
-from .live_retention_table_html import LOG_LOSS_IMPROVEMENT_HELP, RETENTION_IMPROVEMENT_HELP
+from .live_retention_table_html import log_loss_improvement_help, retention_improvement_help
 from .live_review_history import (
     LIVE_REVIEW_SCHEDULING_LABELS,
     LiveReviewHistorySession,
@@ -46,6 +46,10 @@ def render_live_review_history_html(
     log_loss: bool = False,
     active_session_key: str | None = None,
     comparison_focus: str | None = None,
+    compare_with_options: tuple[tuple[str, str], ...] = (("fsrs", "FSRS"),),
+    compare_with: str = "fsrs",
+    compare_with_focus: bool = False,
+    comparison_label: str = "FSRS",
 ) -> str:
     page_size = max(1, int(recent_session_page_size))
     calculated_page_count = max(1, (len(sessions) + page_size - 1) // page_size)
@@ -99,6 +103,22 @@ def render_live_review_history_html(
             "even with Random sort order."
         ),
     ))
+    compare_with_field = asdict(ModalField(
+        name="compare_with",
+        label="Compare with",
+        kind="select",
+        value=compare_with,
+        options=tuple(FieldOption(value, label) for value, label in compare_with_options),
+        change_action="set-compare-with",
+        initial_focus=compare_with_focus,
+        tooltip=(
+            "RWKV columns show the predictions recorded while reviewing. FSRS compares "
+            "them with FSRS's predictions, also recorded then. An RWKV generation compares "
+            "them with that generation's prediction for each saved review: its model state "
+            "is brought up to date first, or built if it has none, which can take a while. "
+            "Sessions that generation scheduled are left out of its columns."
+        ),
+    ))
     previous_disabled = page <= 0
     next_disabled = page >= page_count - 1
     focus_previous = recent_page_focus == "previous" and not previous_disabled
@@ -128,10 +148,12 @@ def render_live_review_history_html(
     if table is None:
         table = live_retention_table_data(
             summary, include_fsrs=include_fsrs, include_rmse_bins=True, include_auc=True,
+            comparison_label=comparison_label,
         )
     return render_svelte_document(
         "live-history", dict(
             filterFields=filter_fields, schedulingField=scheduling_selector,
+            compareWithField=compare_with_field, comparisonLabel=comparison_label,
             applyButton=asdict(ModalButton(
                 "Apply Search", "apply-search", variant="primary", submit=True,
                 button_id="rwkv-history-apply-search",
@@ -148,6 +170,7 @@ def render_live_review_history_html(
                 value=period.value, label=label, selected=period is selected_review_period,
                 focus=period is selected_review_period and review_period_focus,
             ) for period, label in (
+                (LiveReviewPeriod.DAY, "1 day"),
                 (LiveReviewPeriod.WEEK, "1 week"), (LiveReviewPeriod.MONTH, "1 month"),
                 (LiveReviewPeriod.THREE_MONTHS, "3 months"), (LiveReviewPeriod.YEAR, "1 year"),
                 (LiveReviewPeriod.ALL, "all"),
@@ -163,9 +186,10 @@ def render_live_review_history_html(
             sessions=[_session_data(
                 session, include_fsrs=include_fsrs, detail_index=start + index,
                 retention_table_data=(session_metric_tables or {}).get(start + index),
-                metrics_message=session_metrics_message,
+                metrics_message=session_metrics_message, comparison_label=comparison_label,
             ) for index, session in enumerate(visible)],
-            retentionHelp=RETENTION_IMPROVEMENT_HELP, logLossHelp=LOG_LOSS_IMPROVEMENT_HELP,
+            retentionHelp=retention_improvement_help(comparison_label),
+            logLossHelp=log_loss_improvement_help(comparison_label),
         ),
         title="Live Review History", generation=generation, is_dark=is_dark, width="wide",
         bootstrap={"backgroundSelectors": [".rwkv-modal-page", ".rwkv-dialog-footer"]},
@@ -180,6 +204,7 @@ def live_history_session_key(index: int) -> str:
 def _session_data(
     session: LiveReviewHistorySession, *, include_fsrs: bool, detail_index: int,
     retention_table_data: dict | None = None, metrics_message: str = "",
+    comparison_label: str = "FSRS",
 ) -> dict:
     row = _total_row(session.summary)
     if row is None:
@@ -192,7 +217,7 @@ def _session_data(
     if retention_table_data is None:
         retention_table_data = live_retention_table_data(
             session.summary, include_fsrs=include_fsrs, include_rmse_bins=True,
-            include_auc=True, rmse_message=metrics_message,
+            include_auc=True, rmse_message=metrics_message, comparison_label=comparison_label,
         )
     return dict(
         ended=ended, deck=deck, key=live_history_session_key(detail_index),

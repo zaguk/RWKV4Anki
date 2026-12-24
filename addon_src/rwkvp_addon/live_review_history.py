@@ -18,11 +18,12 @@ from .live_review_stats import (
 )
 from .progress import CancelledError, ProgressReporter
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 SECONDS_PER_DAY = 86_400
 
 
 class LiveReviewPeriod(str, Enum):
+    DAY = "day"
     WEEK = "week"
     MONTH = "month"
     THREE_MONTHS = "three_months"
@@ -49,6 +50,8 @@ LIVE_REVIEW_SCHEDULING_LABELS = {
 
 
 LIVE_REVIEW_PERIOD_DAYS: dict[LiveReviewPeriod, int | None] = {
+    # Today: since Anki's last day rollover (the owner asked for it, 2026-12-11).
+    LiveReviewPeriod.DAY: 1,
     LiveReviewPeriod.WEEK: 7,
     # Match the range boundaries used by Anki's Reviews graph.
     LiveReviewPeriod.MONTH: 31,
@@ -70,6 +73,8 @@ class LiveReviewSessionContext:
     minimum_review_limit: int = 0
     # "reviews" or "cards": what the two limits above count.
     limit_unit: str = "reviews"
+    # ∞: past a card maximum, same-day reviews of the session's cards go on.
+    finish_same_day_repeats: bool = False
     order_index: int | None = None
     model_id: str | None = None
     fsrs_comparison_enabled: bool = True
@@ -92,6 +97,7 @@ class LiveReviewHistorySession:
     skipped_count: int
     summary: LiveRetentionSummary
     limit_unit: str = "reviews"
+    finish_same_day_repeats: bool = False
 
     @property
     def review_count(self) -> int:
@@ -159,13 +165,14 @@ def append_live_review_history_session(
                 review_limit,
                 minimum_review_limit,
                 limit_unit,
+                finish_same_day_repeats,
                 order_index,
                 model_id,
                 fsrs_comparison_enabled,
                 review_count,
                 skipped_count,
                 created_at_ms
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 resolved_session_id,
@@ -178,6 +185,7 @@ def append_live_review_history_session(
                 _optional_int(context.review_limit),
                 int(context.minimum_review_limit),
                 _limit_unit(context.limit_unit),
+                _bool_int(context.finish_same_day_repeats),
                 _optional_int(context.order_index),
                 context.model_id,
                 _bool_int(context.fsrs_comparison_enabled),
@@ -205,12 +213,10 @@ def append_live_review_history_session(
                 source_deck_id,
                 desired_retention,
                 active_desired_retention,
-                rwkv_stability_days,
-                fsrs_difficulty,
                 answered_at_ms,
                 randomly_selected,
                 ordinal
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 _review_values(resolved_session_id, record, ordinal)
@@ -321,6 +327,7 @@ def _ensure_schema(db: sqlite3.Connection) -> None:
             review_limit INTEGER,
             minimum_review_limit INTEGER NOT NULL DEFAULT 0,
             limit_unit TEXT NOT NULL DEFAULT 'reviews',
+            finish_same_day_repeats INTEGER NOT NULL DEFAULT 0,
             order_index INTEGER,
             model_id TEXT,
             fsrs_comparison_enabled INTEGER NOT NULL DEFAULT 1,
@@ -330,6 +337,9 @@ def _ensure_schema(db: sqlite3.Connection) -> None:
         )
         """
     )
+    # rwkv_stability_days and fsrs_difficulty belonged to Adaptive Desired Retention,
+    # which was removed. Nothing writes or reads them; they stay so that v0.1.3 and
+    # earlier can still open the file.
     db.execute(
         """
         CREATE TABLE IF NOT EXISTS live_review_reviews (
@@ -371,6 +381,12 @@ def _ensure_schema(db: sqlite3.Connection) -> None:
         db.execute(
             "ALTER TABLE live_review_sessions "
             "ADD COLUMN limit_unit TEXT NOT NULL DEFAULT 'reviews'"
+        )
+    # Sessions saved before ∞ existed all ended at their maximum.
+    if "finish_same_day_repeats" not in session_columns:
+        db.execute(
+            "ALTER TABLE live_review_sessions "
+            "ADD COLUMN finish_same_day_repeats INTEGER NOT NULL DEFAULT 0"
         )
     db.execute(
         """
@@ -422,6 +438,7 @@ def _history_session_from_row(
         review_limit=_optional_int(row["review_limit"]),
         minimum_review_limit=int(row["minimum_review_limit"]),
         limit_unit=_limit_unit(row["limit_unit"]),
+        finish_same_day_repeats=bool(row["finish_same_day_repeats"]),
         order_index=_optional_int(row["order_index"]),
         model_id=row["model_id"],
         fsrs_comparison_enabled=bool(row["fsrs_comparison_enabled"]),
@@ -452,8 +469,6 @@ def _review_values(
         _optional_int(record.source_deck_id),
         _sqlite_float(record.desired_retention),
         _sqlite_float(record.active_desired_retention),
-        _sqlite_float(record.rwkv_stability_days),
-        _sqlite_float(record.fsrs_difficulty),
         _optional_int(record.answered_at_ms) or int(record.review_id),
         _bool_int(record.randomly_selected),
         int(ordinal),
@@ -484,8 +499,6 @@ def _record_from_row(row: sqlite3.Row) -> LiveRetentionRecord | None:
         active_desired_retention=_sqlite_optional_float(
             row["active_desired_retention"]
         ),
-        rwkv_stability_days=_sqlite_optional_float(row["rwkv_stability_days"]),
-        fsrs_difficulty=_sqlite_optional_float(row["fsrs_difficulty"]),
         answered_at_ms=_optional_int(row["answered_at_ms"]),
         randomly_selected=row["randomly_selected"] == 1,
     )

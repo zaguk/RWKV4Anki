@@ -5,7 +5,7 @@ v2o's rows are every revlog row with ease 1-4 in id order, cram rows included, s
 the learn-start rule, cram classification and deleted-card reconstruction itself:
 the add-on never trims learning sequences or normalizes filtered reviews for v2o.
 
-Rated rows receive the same per-card metadata as v1/v5o rows (elapsed days, review
+Rated rows receive the same per-card metadata as v1 rows (elapsed days, review
 counts, prior lapses), so cross-generation metrics compare the same reviews. Cram
 rows are recorded with metadata computed from the card's previous rated row but do
 not advance it, exactly as if they were absent from the metric history.

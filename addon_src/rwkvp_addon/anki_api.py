@@ -3,8 +3,8 @@ from __future__ import annotations
 import datetime as dt
 import math
 import time
-from collections.abc import Iterable
-from dataclasses import dataclass
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, replace
 from enum import Enum
 
 from .curve_reschedule import (
@@ -330,6 +330,47 @@ def deck_retentions_for_subtree(col, deck_id: int) -> list[DeckRetention]:
     return [deck_retention(col, did) for _name, did in deck_and_child_name_ids(col, deck_id)]
 
 
+def deck_retention_by_card(
+    col,
+    card_ids: Iterable[int],
+    *,
+    same_day_by_deck: Mapping[int, float] | None = None,
+) -> dict[int, DeckRetention]:
+    """Each card's row of the DR table a Live Session window starts from.
+
+    A card takes the row of its own deck, its home deck while it sits in a
+    filtered deck, as a Live Session does: the deck's DR in Anki, its own
+    desired retention if it has one, otherwise its preset's
+    (``deck_retention``), and the deck's saved Same-day DR from
+    ``same_day_by_deck`` (None, which follows DR, when it has none). A card
+    whose deck is a filtered deck without a home deck, or a deck that no longer
+    exists (only in a damaged collection, which Check Database repairs), has no
+    row and is left out, rather than failing the whole lookup.
+    """
+
+    same_day = same_day_by_deck or {}
+    by_deck: dict[int, DeckRetention | None] = {}
+    rows: dict[int, DeckRetention] = {}
+    for card_id, info in card_schedule_info_for_ids(col, card_ids).items():
+        deck_id = info.source_deck_id
+        if deck_id is None:
+            continue
+        if deck_id not in by_deck:
+            missing = col.decks.get(deck_id, default=False) is None
+            by_deck[deck_id] = (
+                None
+                if missing or is_filtered_deck(col, deck_id)
+                else replace(
+                    deck_retention(col, deck_id),
+                    same_day_desired_retention=same_day.get(int(deck_id)),
+                )
+            )
+        row = by_deck[deck_id]
+        if row is not None:
+            rows[card_id] = row
+    return rows
+
+
 def deck_scheduling_config(col, deck_id: int) -> DeckSchedulingConfig:
     retention = deck_retention(col, int(deck_id))
     preset = preset_by_id(col, retention.preset_id, int(deck_id))
@@ -420,36 +461,6 @@ def card_schedule_info_for_ids(
                 modified_secs=int(row[13] or 0),
             )
     return infos
-
-
-def fsrs_difficulties_for_card_ids(
-    col,
-    card_ids: Iterable[int],
-) -> dict[int, float]:
-    ids = sorted({int(card_id) for card_id in card_ids})
-    if not ids:
-        return {}
-    difficulties: dict[int, float] = {}
-    for id_chunk in _chunks(ids, CARD_SCHEDULE_INFO_QUERY_CHUNK_SIZE):
-        try:
-            rows = col.db.all(
-                f"""
-                SELECT id, extract_fsrs_variable(data, 'd')
-                FROM cards
-                WHERE id IN {_sql_id_list(id_chunk)}
-                """
-            )
-        except Exception:
-            continue
-        for row in rows:
-            try:
-                card_id = int(row[0])
-                difficulty = float(row[1])
-            except (TypeError, ValueError, IndexError):
-                continue
-            if math.isfinite(difficulty):
-                difficulties[card_id] = difficulty
-    return difficulties
 
 
 def fsrs_retrievabilities_for_card_ids(
@@ -739,6 +750,8 @@ def create_filtered_deck_from_card_ids_with_changes(
         # a search order for an arbitrary mixed sequence. Reposition only cards
         # actually moved into this newly created deck, preserving original due
         # and all scheduling fields. Keep creation and order in one undo step.
+        # Anki cannot put back a due number of exactly 0 (``odue`` 0 means none
+        # is stored), so such a card keeps it and comes after the others.
         undo_step = int(col.undo_status().last_step)
         members = set(col.find_cards(f"did:{int(result.id)}"))
         cards = []
@@ -746,7 +759,7 @@ def create_filtered_deck_from_card_ids_with_changes(
             if int(card_id) not in members:
                 continue
             card = col.get_card(int(card_id))
-            if int(card.did) == int(result.id) and int(card.odid) != 0:
+            if int(card.did) == int(result.id) and int(card.odid) != 0 and int(card.odue) != 0:
                 card.due = -len(card_ids) + index
                 cards.append(card)
         if cards:

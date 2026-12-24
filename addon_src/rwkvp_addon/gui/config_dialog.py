@@ -48,11 +48,11 @@ from ..config_options import (
 from ..initial_setup import mark_initial_setup_seen_for_mw
 from ..model_generation import (
     MODEL_GENERATIONS,
-    generations_offered_for_comparison,
     model_generation_supports_curves,
     model_generation_supports_filtered_review_normalization,
 )
 from ..profile_store import ProfileStore
+from ..raw_collection import gpu_availability_by_generation
 from ..review_type_normalization import (
     FilteredReviewNormalizationPolicy,
     filtered_review_normalization_policy_for_store,
@@ -66,9 +66,11 @@ from ..rwkv_performance_modes import (
     available_process_many_modes,
     prediction_mode_label,
 )
+from ..rwkv_processing import runtime_gpu_probe
 from ..setup_wizard_benchmarks import SETUP_MODE_REPETITIONS, PredictionRefreshSearchResult
 from ..speed_test import speed_test_checkpoint_is_usable
 from ..vendor_bootstrap import rwkv_gpu_available
+from .web_dialog import only_closed_a_system_list
 from .web_message import (
     WebMessageOwner,
     WebMessageSession,
@@ -128,6 +130,14 @@ class RWKVConfigDialog(QDialog):
         self._initial_setup_requested = bool(initial_setup)
         self._predict_gpu_available = rwkv_gpu_available("predict")
         self._process_gpu_available = rwkv_gpu_available("process")
+        # Each generation's own answer, (predict, process): v3o's prediction
+        # needs more of an adapter than the machine-level probe checks (v3o
+        # goal D12). Every other generation's equals the machine's.
+        self._gpu_by_generation = gpu_availability_by_generation(
+            predict=self._predict_gpu_available,
+            process=self._process_gpu_available,
+            runtime_probe=runtime_gpu_probe,
+        )
         self._visible_options = visible_config_options(
             predict_gpu_available=self._predict_gpu_available
         )
@@ -143,6 +153,12 @@ class RWKVConfigDialog(QDialog):
         )
         self._speed_test_checkpoint_usable = _speed_test_checkpoint_available(self._mw)
         self._profile_store = ProfileStore.for_profile(profile_name(self._mw))
+        # A switch back to a generation selects its saved checkpoint's model,
+        # so that checkpoint is reused (v3o goal D27).
+        self._saved_model_by_generation = {
+            generation: self._profile_store.for_generation(generation).saved_checkpoint_model_id()
+            for generation in MODEL_GENERATIONS
+        }
         self._filtered_review_policy = filtered_review_normalization_policy_for_store(
             self._profile_store
         )
@@ -153,7 +169,7 @@ class RWKVConfigDialog(QDialog):
         self._config = sanitize_choice_values(
             initial,
             options=self._visible_options,
-            choices=self._choices,
+            choices=self._generation_choices(initial),
         )
         self._draft = dict(self._config)
         self._apply_enabled = False
@@ -205,7 +221,14 @@ class RWKVConfigDialog(QDialog):
                 action="comparison",
                 enabled=True,
             )
-            for name in ("generations", "models", "state-precision", "gpu-math", "deleted-reviews")
+            for name in (
+                "generations",
+                "models",
+                "state-precision",
+                "gpu-math",
+                "gpu-details",
+                "deleted-reviews",
+            )
         }
         from .setup_wizard_controller import SetupWizardController
 
@@ -214,6 +237,7 @@ class RWKVConfigDialog(QDialog):
             predict_gpu_available=self._predict_gpu_available,
             process_gpu_available=self._process_gpu_available,
             model_ids_by_generation=self._model_choices_by_generation,
+            gpu_by_generation=self._gpu_by_generation,
         )
         parent_destroyed = getattr(dialog_parent, "destroyed", None)
         if parent_destroyed is not None:
@@ -231,6 +255,30 @@ class RWKVConfigDialog(QDialog):
         else:
             self.resize(940, 720)
 
+    def _gpu_for(self, generation: object) -> tuple[bool, bool]:
+        """A generation's own GPU answer, (predict, process) (v3o goal D12)."""
+
+        return self._gpu_by_generation.get(
+            str(generation), (self._predict_gpu_available, self._process_gpu_available),
+        )
+
+    def _generation_choices(
+        self, config: Mapping[str, Any],
+    ) -> dict[tuple[str, ...], tuple[str, ...]]:
+        """The choices open to ``config``'s generation on this machine (D12).
+
+        Equal to the machine-level choices for every generation whose GPU
+        answer is the machine's; only the GPU modes can differ.
+        """
+
+        predict, process = self._gpu_for(configured_model_generation(config))
+        return _choices_for_options(
+            self._visible_options,
+            predict_gpu_available=predict,
+            process_gpu_available=process,
+            model_choices_by_generation=self._model_choices_by_generation,
+        )
+
     def _render(self) -> None:
         if self._progress_owner.active:
             raise RuntimeError("cannot rerender RWKV Settings while progress is active")
@@ -246,6 +294,8 @@ class RWKVConfigDialog(QDialog):
                 apply_enabled=self._apply_enabled,
                 generation=self._render_generation,
                 model_choices_by_generation=self._model_choices_by_generation,
+                gpu_by_generation=self._gpu_by_generation,
+                saved_model_by_generation=self._saved_model_by_generation,
             ),
             context=self,
         )
@@ -307,13 +357,18 @@ class RWKVConfigDialog(QDialog):
                 action == "setup" and setup_event == "open" and not self._setup_wizard.active
             )
             if should_merge_values:
-                self._draft = normalized_addon_config(
+                draft = normalized_addon_config(
                     config_from_web_values(
                         self._draft,
                         values,
                         options=self._visible_options,
                         choices=self._choices,
                     )
+                )
+                self._draft = sanitize_choice_values(
+                    draft,
+                    options=self._visible_options,
+                    choices=self._generation_choices(draft),
                 )
                 self._set_apply_enabled(self._draft != self._config)
             if action == "speed-test":
@@ -423,7 +478,7 @@ class RWKVConfigDialog(QDialog):
             show_process_many_speed_test(
                 parent=self,
                 button=button,
-                gpu_available=self._process_gpu_available,
+                gpu_available=self._gpu_for(configured_model_generation(self._draft))[1],
                 calculate_curves=calculate_forgetting_curves(self._draft),
                 model_id=str(self._draft[MODEL_CONFIG_KEY]),
                 model_generation=configured_model_generation(self._draft),
@@ -439,6 +494,11 @@ class RWKVConfigDialog(QDialog):
                 button=button,
                 batch_sizes={mode: predict_many_batch_size(self._draft, mode) for mode in modes},
                 gpu_available=self._predict_gpu_available,
+                # The test runs the loaded checkpoint's generation (D12).
+                generation_gpu_available={
+                    generation: predict
+                    for generation, (predict, _process) in self._gpu_by_generation.items()
+                },
             )
             return
         if name == "curves":
@@ -498,8 +558,13 @@ class RWKVConfigDialog(QDialog):
 
             show_gpu_math_comparison(
                 parent=self, button=button, config=self._draft,
-                gpu_available=self._predict_gpu_available,
+                gpu_available=self._gpu_for(configured_model_generation(self._draft))[0],
             )
+            return
+        if name == "gpu-details":
+            from .gpu_details_dialog import show_gpu_details
+
+            show_gpu_details(parent=self, button=button)
             return
         if name == "state-precision":
             from .precision_comparison_dialog import show_state_precision_comparison
@@ -518,20 +583,10 @@ class RWKVConfigDialog(QDialog):
             from ..addon_config import retain_multiple_model_generations
             from .state_comparison_dialog import show_generations_comparison
 
-            # A deprecated generation is compared only for someone who uses it
-            # or has it selected here (v2o goal D32), as in Guided Setup.
-            selected_generation = configured_model_generation(self._draft)
-            compared = generations_offered_for_comparison(
-                self._model_choices_by_generation,
-                in_use=(configured_model_generation(self._config), selected_generation),
-            )
             show_generations_comparison(
                 parent=self, button=button,
-                model_ids_by_generation={
-                    generation: self._model_choices_by_generation[generation]
-                    for generation in compared
-                },
-                current_model_generation=selected_generation,
+                model_ids_by_generation=dict(self._model_choices_by_generation),
+                current_model_generation=configured_model_generation(self._draft),
                 include_deleted_reviews=include_deleted,
                 retain_generations=retain_multiple_model_generations(self._draft),
                 state_precision=state_precision(self._draft),
@@ -582,7 +637,7 @@ class RWKVConfigDialog(QDialog):
         ):
             # The setting does not apply to this generation (it is shown
             # disabled). Saving other settings must leave the profile's policy,
-            # which v1 and v5o checkpoints are bound to, exactly as it was.
+            # which v1 checkpoints are bound to, exactly as it was.
             updated_policy = persisted_policy
         if _model_change_is_blocked(self._mw, persisted, updated):
             show_web_warning(
@@ -745,6 +800,10 @@ class RWKVConfigDialog(QDialog):
             return
         super().closeEvent(event)
 
+    def keyPressEvent(self, event) -> None:  # noqa: N802 - Qt override
+        if not only_closed_a_system_list(event, self.web):
+            super().keyPressEvent(event)
+
     def start_web_progress(
         self,
         *,
@@ -790,7 +849,7 @@ class RWKVConfigDialog(QDialog):
         self._draft = sanitize_choice_values(
             defaults,
             options=self._visible_options,
-            choices=self._choices,
+            choices=self._generation_choices(defaults),
         )
         self._set_apply_enabled(self._draft != self._config)
         self._render()
@@ -854,7 +913,7 @@ class RWKVConfigDialog(QDialog):
         self._draft = sanitize_choice_values(
             self._draft,
             options=self._visible_options,
-            choices=self._choices,
+            choices=self._generation_choices(self._draft),
         )
         self._set_apply_enabled(self._draft != self._config)
         if render:

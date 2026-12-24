@@ -5,9 +5,7 @@ from collections.abc import Mapping
 
 from aqt import mw
 
-from ..adaptive_retention import adaptive_retention_card_data_for_card_ids
 from ..addon_config import (
-    adaptive_desired_retention_enabled,
     addon_config_for_mw,
     calculate_forgetting_curves,
     minimum_review_widening_extra,
@@ -20,7 +18,6 @@ from ..anki_api import (
     ensure_no_deck_name_collision,
     filtered_deck_card_ids,
     find_cards,
-    fsrs_difficulties_for_card_ids,
     rename_deck_in_last_undo_step,
     validate_search,
 )
@@ -51,12 +48,16 @@ from ..rwkv_modes import (
     generated_deck_name_prefixes_for_mode_collision,
     mode_spec,
 )
+from ..same_day_retention import (
+    forget_same_day_retentions,
+    save_same_day_retentions,
+    with_saved_same_day_retentions,
+)
 from ..study_session_controller import (
     StudySessionFormController,
     StudySessionFormSpec,
     StudySessionRequest,
 )
-from ..vendor_bootstrap import require_rwkv_interval
 from .checkpoint_failure import handle_checkpoint_failure
 from .common import (
     ProgressStage,
@@ -113,7 +114,12 @@ class FilteredDeckDialog(WebDialogHost):
         self.mode_spec = mode_spec(mode)
         self.settings_key = filtered_deck_settings_key(mode, self.deck_id)
         self.source_name = deck_name(mw.col, self.deck_id)
-        self.retentions = tuple(deck_retentions_for_subtree(mw.col, self.deck_id))
+        settings = store_for_mw(mw).settings()
+        # DR from Anki each time; each deck's saved Same-day DR on top.
+        self.retentions = with_saved_same_day_retentions(
+            deck_retentions_for_subtree(mw.col, self.deck_id),
+            settings,
+        )
         self.form_spec = _filtered_deck_form_spec(
             self.mode_spec.filtered_deck_title,
             random_card_available=self.mode == RetrievabilityMode.IMMEDIATE,
@@ -124,11 +130,10 @@ class FilteredDeckDialog(WebDialogHost):
             retentions=self.retentions,
             order_options=FILTERED_DECK_ORDER_OPTIONS,
             saved_settings=_saved_deck_settings(
-                store_for_mw(mw).settings(),
+                settings,
                 group_key="filtered_deck_settings",
                 settings_key=self.settings_key,
             ),
-            adaptive_available=adaptive_desired_retention_enabled(addon_config_for_mw(mw)),
             on_submit_requested=self._start_build,
             on_check_requested=self._matching_candidate_count,
             on_restore_defaults=self._delete_saved_settings,
@@ -157,7 +162,7 @@ class FilteredDeckDialog(WebDialogHost):
             return False
 
         settings = self._filtered_deck_settings(request)
-        search_filter = request.extra_search
+        search_filter = request.candidate_filter
         search = filtered_deck_candidate_search(
             active_card_search_for_deck(mw.col, self.deck_id),
             settings,
@@ -178,7 +183,7 @@ class FilteredDeckDialog(WebDialogHost):
         request: StudySessionRequest,
         settings: FilteredDeckSettings,
     ) -> None:
-        search_filter = request.extra_search
+        search_filter = request.candidate_filter
         store = store_for_mw(mw)
         manager = manager_for_mw(mw)
 
@@ -216,11 +221,6 @@ class FilteredDeckDialog(WebDialogHost):
                 )
             progress.update(0, 1, "Reading card tie-break metadata")
             card_sort_info = _card_sort_info_for_ids(col, card_ids)
-            fsrs_difficulties = (
-                fsrs_difficulties_for_card_ids(col, card_ids)
-                if _adaptive_retention_enabled(settings)
-                else {}
-            )
             review_load = load_review_data_for_checkpoint(
                 col,
                 store,
@@ -235,7 +235,6 @@ class FilteredDeckDialog(WebDialogHost):
                 card_ids,
                 review_load,
                 card_sort_info,
-                fsrs_difficulties,
             )
 
         def plan_op(_col, progress, previous):
@@ -246,7 +245,6 @@ class FilteredDeckDialog(WebDialogHost):
                 card_ids,
                 review_load,
                 card_sort_info,
-                fsrs_difficulties,
             ) = previous
             runtime = None
             if self.mode == RetrievabilityMode.IMMEDIATE:
@@ -275,17 +273,6 @@ class FilteredDeckDialog(WebDialogHost):
                     prediction_source,
                     progress,
                 )
-                adaptive_retention_by_card = (
-                    adaptive_retention_card_data_for_card_ids(
-                        card_ids,
-                        latest_curves_by_card=manager.latest_curves_for_cards(card_ids),
-                        fsrs_difficulties_by_card=fsrs_difficulties,
-                        interval_for_curve=require_rwkv_interval(),
-                    )
-                    if _adaptive_retention_enabled(settings)
-                    else {}
-                )
-
                 plan = build_filtered_deck_plan(
                     source_deck_id=self.deck_id,
                     source_deck_name=source_name,
@@ -296,7 +283,6 @@ class FilteredDeckDialog(WebDialogHost):
                     predictor=predictor,
                     settings=settings,
                     card_sort_info=card_sort_info,
-                    adaptive_retention_by_card=adaptive_retention_by_card,
                     deck_name_prefix=deck_name_prefix,
                 )
                 return plan, deck_name_prefix, collision_prefixes
@@ -351,6 +337,7 @@ class FilteredDeckDialog(WebDialogHost):
                 filtered_settings = {}
                 all_settings["filtered_deck_settings"] = filtered_settings
             filtered_settings[self.settings_key] = request.saved_settings(self.form_spec)
+            save_same_day_retentions(all_settings, request.remembered_retentions, self.retentions)
             store.write_settings(all_settings)
             return gathered_plan, op_result, held
 
@@ -413,7 +400,6 @@ class FilteredDeckDialog(WebDialogHost):
             same_day_only=request.same_day_only,
             minimum=request.minimum,
             minimum_retention_extra_quantum=minimum_review_widening_extra(addon_config_for_mw(mw)),
-            adaptive_retention=request.adaptive_retention_settings,
             random_card_percent=(
                 request.random_card_percent if self.mode == RetrievabilityMode.IMMEDIATE else 0.0
             ),
@@ -453,6 +439,7 @@ class FilteredDeckDialog(WebDialogHost):
         filtered_settings = settings.get("filtered_deck_settings", {})
         if isinstance(filtered_settings, dict):
             filtered_settings.pop(self.settings_key, None)
+        forget_same_day_retentions(settings, (item.deck_id for item in self.retentions))
         store.write_settings(settings)
 
     def _show_warning(self, message: str) -> None:
@@ -548,8 +535,3 @@ def _additional_collision_prefixes(
     prefixes: tuple[str, ...],
 ) -> tuple[str, ...]:
     return tuple(prefix for prefix in prefixes if prefix != primary_prefix)
-
-
-def _adaptive_retention_enabled(settings: FilteredDeckSettings) -> bool:
-    adaptive = settings.adaptive_retention
-    return bool(adaptive is not None and adaptive.enabled)

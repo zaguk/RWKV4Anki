@@ -78,6 +78,7 @@ def create_standalone_overlay_host(
         web_minimum_height=250,
         modality=Qt.WindowModality.WindowModal,
         requires_collection=False,
+        grows_for_messages=True,
     )
     dialog.open()
     return dialog

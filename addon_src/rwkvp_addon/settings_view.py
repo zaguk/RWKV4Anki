@@ -97,8 +97,8 @@ def settings_pages(
                             "maximum": option.maximum,
                             "requiresCurves": option.requires_curves,
                             "requiresV1": option.requires_v1_generation,
-                            "v5UnavailableReason": option.v5_unavailable_reason,
-                            "v2oUnavailableReason": option.v2o_unavailable_reason,
+                            # Keyed by the generations the setting does not apply to.
+                            "unavailableReasons": option.unavailable_reasons(),
                             "parentPath": "/".join(option.parent_key_path)
                             if option.parent_key_path
                             else None,

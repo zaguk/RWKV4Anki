@@ -5,11 +5,6 @@ import random
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
 
-from .adaptive_retention import (
-    AdaptiveRetentionCardData,
-    AdaptiveRetentionSettings,
-    active_desired_retention_with_adaptive,
-)
 from .anki_api import DeckRetention
 from .filtered_deck_sort import (
     FilteredDeckOrder,
@@ -20,6 +15,7 @@ from .filtered_deck_sort import (
 from .retrievability import CardPrediction
 from .review_load_policy import (
     DEFAULT_MINIMUM_RETENTION_STEP,
+    active_desired_retention,
     is_same_day_elapsed,
     select_with_minimum_retention,
     validate_random_card_percent,
@@ -42,7 +38,6 @@ class FilteredDeckSettings:
     same_day_only: bool = False
     minimum: int = 0
     minimum_retention_extra_quantum: float = DEFAULT_MINIMUM_RETENTION_STEP
-    adaptive_retention: AdaptiveRetentionSettings | None = None
     random_card_percent: float = 0.0
 
     def __post_init__(self) -> None:
@@ -58,19 +53,13 @@ class FilteredDeckCandidate:
     elapsed_days: float = -1
     sort_info: FilteredDeckSortInfo | None = None
     same_day_desired_retention: float | None = None
-    rwkv_stability_days: float | None = None
-    fsrs_difficulty: float | None = None
-    adaptive_retention: AdaptiveRetentionSettings | None = None
 
     @property
     def active_desired_retention(self) -> float:
-        return active_desired_retention_with_adaptive(
+        return active_desired_retention(
             self.desired_retention,
             self.same_day_desired_retention,
             elapsed_days=self.elapsed_days,
-            adaptive_settings=self.adaptive_retention,
-            rwkv_stability_days=self.rwkv_stability_days,
-            fsrs_difficulty=self.fsrs_difficulty,
         )
 
 
@@ -100,14 +89,10 @@ def build_filtered_deck_plan(
     predictor,
     settings: FilteredDeckSettings,
     card_sort_info: Mapping[int, FilteredDeckSortInfo] | None = None,
-    adaptive_retention_by_card: Mapping[int, AdaptiveRetentionCardData] | None = None,
     deck_name_prefix: str | None = None,
 ) -> FilteredDeckPlan:
     card_id_list = [int(card_id) for card_id in card_ids]
     sort_info_by_card = {int(key): value for key, value in (card_sort_info or {}).items()}
-    adaptive_by_card = {
-        int(key): value for key, value in (adaptive_retention_by_card or {}).items()
-    }
     rows = prediction_rows_for_card_ids(
         card_id_list,
         review_data,
@@ -126,7 +111,6 @@ def build_filtered_deck_plan(
             if retention and retention.same_day_desired_retention is not None
             else desired
         )
-        adaptive_data = adaptive_by_card.get(card_id)
         predicted_candidates.append(
             FilteredDeckCandidate(
                 card_id=card_id,
@@ -137,13 +121,6 @@ def build_filtered_deck_plan(
                 elapsed_days=float(row.get("elapsed_days", -1)),
                 sort_info=sort_info_by_card.get(card_id)
                 or FilteredDeckSortInfo(card_id=card_id),
-                rwkv_stability_days=(
-                    adaptive_data.rwkv_stability_days if adaptive_data else None
-                ),
-                fsrs_difficulty=(
-                    adaptive_data.fsrs_difficulty if adaptive_data else None
-                ),
-                adaptive_retention=settings.adaptive_retention,
             )
         )
 

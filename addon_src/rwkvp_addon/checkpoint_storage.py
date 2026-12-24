@@ -119,6 +119,18 @@ def rust_checkpoint_identity_counts(
     )
 
 
+def rust_checkpoint_fixed_bytes(counts: RustCheckpointIdentityCounts) -> int:
+    """The fixed per-entity arithmetic: FP32-sized card, note, deck and preset state."""
+
+    return (
+        max(0, int(counts.card_count)) * RUST_CHECKPOINT_CARD_BYTES
+        + max(0, int(counts.note_count)) * RUST_CHECKPOINT_NOTE_BYTES
+        + max(0, int(counts.deck_count)) * RUST_CHECKPOINT_DECK_BYTES
+        + max(0, int(counts.preset_count)) * RUST_CHECKPOINT_PRESET_BYTES
+        + RUST_CHECKPOINT_GLOBAL_BYTES
+    )
+
+
 def estimate_rust_checkpoint_storage_from_counts(
     counts: RustCheckpointIdentityCounts,
     *,
@@ -139,13 +151,7 @@ def estimate_rust_checkpoint_storage_from_counts(
     estimated = (
         int(expected_checkpoint_bytes)
         if expected_checkpoint_bytes is not None
-        else (
-            unique_card_count * RUST_CHECKPOINT_CARD_BYTES
-            + unique_note_count * RUST_CHECKPOINT_NOTE_BYTES
-            + unique_deck_count * RUST_CHECKPOINT_DECK_BYTES
-            + unique_preset_count * RUST_CHECKPOINT_PRESET_BYTES
-            + RUST_CHECKPOINT_GLOBAL_BYTES
-        )
+        else rust_checkpoint_fixed_bytes(counts)
     )
     if estimated < 0:
         raise ValueError("Expected checkpoint size must be non-negative.")
@@ -239,6 +245,7 @@ def ensure_rust_checkpoint_disk_space_for_estimate(
     checkpoint_path: Path,
     *,
     safety_margin: float = RUST_CHECKPOINT_SAFETY_MARGIN,
+    before_build: bool = False,
 ) -> None:
     checkpoint_dir = Path(checkpoint_path).parent
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
@@ -250,6 +257,7 @@ def ensure_rust_checkpoint_disk_space_for_estimate(
                 estimate=estimate,
                 available_bytes=available,
                 safety_margin=safety_margin,
+                before_build=before_build,
             )
         )
 
@@ -269,18 +277,30 @@ def _low_disk_space_message(
     estimate: RustCheckpointStorageEstimate,
     available_bytes: int,
     safety_margin: float,
+    before_build: bool,
 ) -> str:
     percent = int(round(max(0.0, float(safety_margin)) * 100))
+    if before_build:
+        refused = (
+            "Not enough free disk space to build the RWKV checkpoint. "
+            "The build was not started."
+        )
+        advice = "Free disk space, then try again."
+    else:
+        refused = (
+            "Not enough free disk space to save the RWKV checkpoint. "
+            "The checkpoint write was canceled before creating the temporary "
+            "checkpoint file."
+        )
+        advice = "Free disk space, then try updating or rebuilding the checkpoint again."
     return (
-        "Not enough free disk space to save the RWKV checkpoint. "
-        "The checkpoint write was canceled before creating the temporary "
-        "checkpoint file.\n\n"
+        f"{refused}\n\n"
         f"Checkpoint folder: {checkpoint_path.parent}\n"
         f"Estimated checkpoint size: {format_storage_bytes(estimate.estimated_checkpoint_bytes)}\n"
         f"Required free space with {percent}% safety margin: "
         f"{format_storage_bytes(estimate.required_free_bytes)}\n"
         f"Available free space: {format_storage_bytes(available_bytes)}\n\n"
-        "Free disk space, then try updating or rebuilding the checkpoint again."
+        f"{advice}"
     )
 
 

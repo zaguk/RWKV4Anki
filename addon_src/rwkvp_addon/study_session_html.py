@@ -21,7 +21,6 @@ def render_study_session_dialog_html(
     retentions: Sequence[DeckRetention],
     order_options: Sequence[tuple[int, str]],
     draft: StudySessionDraft,
-    adaptive_available: bool,
     filter_count: int | None,
     running: bool = False,
     focus_target: str | None = None,
@@ -40,7 +39,6 @@ def render_study_session_dialog_html(
             "retentions": [{"name": retention.name} for retention in retentions],
             "order_options": list(order_options),
             "draft": asdict(draft),
-            "adaptive_available": adaptive_available,
             "count_label": (
                 candidate_filter_count_label(filter_count) if filter_count is not None else None
             ),

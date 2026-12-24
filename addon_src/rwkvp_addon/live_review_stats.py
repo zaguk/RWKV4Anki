@@ -29,10 +29,12 @@ class LiveRetentionRecord:
     source_deck_id: int | None = None
     desired_retention: float | None = None
     active_desired_retention: float | None = None
-    rwkv_stability_days: float | None = None
-    fsrs_difficulty: float | None = None
     answered_at_ms: int | None = None
     randomly_selected: bool = False
+    # Live Review History only, never saved: the comparison model scheduled this
+    # answer's session, so the comparison column (``fsrs_predicted_retrievability``)
+    # is empty on purpose rather than missing.
+    comparison_left_out: bool = False
 
 
 @dataclass(frozen=True)
@@ -149,8 +151,6 @@ def retention_record_for_answer(
         source_deck_id=_optional_int(getattr(candidate, "source_deck_id", None)),
         desired_retention=_candidate_float(candidate, "desired_retention"),
         active_desired_retention=_candidate_float(candidate, "active_desired_retention"),
-        rwkv_stability_days=_candidate_float(candidate, "rwkv_stability_days"),
-        fsrs_difficulty=_candidate_float(candidate, "fsrs_difficulty"),
         answered_at_ms=review_id,
         randomly_selected=bool(randomly_selected),
     )
@@ -290,9 +290,13 @@ def summarize_live_log_loss(
     )
 
 
-def _probability(value: float | None) -> float | None:
+def live_probability(value: float | None) -> float | None:
+    """The value when Live scoring accepts it as a forecast, else None."""
     parsed = _finite_optional_float(value)
     return parsed if parsed is not None and 0.0 <= parsed <= 1.0 else None
+
+
+_probability = live_probability
 
 
 def summarize_live_auc(

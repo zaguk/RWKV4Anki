@@ -4,23 +4,29 @@ from pathlib import Path, PurePath
 
 from .constants import (
     DEFAULT_MODEL_ID,
+    REMOVED_V5O_MODEL_IDS,
+    REPLACED_V3O_MODEL_IDS,
     RETIRED_V2O_MODEL_ID,
     V2O_MODEL_ID,
     V2O_MODEL_IDS,
-    V5O_MODEL_ID,
+    V3O_MODEL_ID,
+    V3O_MODEL_IDS,
     VENDOR_ROOT,
 )
 from .model_generation import (
     MODEL_GENERATIONS,
     V1_MODEL_GENERATION,
     V2O_MODEL_GENERATION,
-    V5O_MODEL_GENERATION,
+    V3O_MODEL_GENERATION,
+    V5O_REMOVED_MODEL_GENERATION,
     model_generation_capabilities,
     normalize_model_generation,
 )
 
 # Retired artifact names: never listed, resolved or migrated.
-RETIRED_MODEL_IDS = frozenset({RETIRED_V2O_MODEL_ID, "rwkv-p-v5o"})
+RETIRED_MODEL_IDS = frozenset(
+    {RETIRED_V2O_MODEL_ID, *REMOVED_V5O_MODEL_IDS, *REPLACED_V3O_MODEL_IDS}
+)
 
 DEFAULT_BUNDLED_MODEL_GENERATION = V1_MODEL_GENERATION
 
@@ -29,7 +35,7 @@ def default_model_id_for_generation(model_generation: object) -> str:
     return {
         V1_MODEL_GENERATION: DEFAULT_MODEL_ID,
         V2O_MODEL_GENERATION: V2O_MODEL_ID,
-        V5O_MODEL_GENERATION: V5O_MODEL_ID,
+        V3O_MODEL_GENERATION: V3O_MODEL_ID,
     }[normalize_model_generation(model_generation)]
 
 
@@ -38,13 +44,19 @@ def model_storage_subdirectory(model_generation: object) -> str:
 
 
 def legacy_model_generation(model_id: object) -> str:
-    """Classify only known non-v1 names in old flat model directories."""
+    """Classify only known non-v1 names in old flat model directories.
 
-    known = {
-        V5O_MODEL_ID: V5O_MODEL_GENERATION,
-        "rwkv-p-v5o": V5O_MODEL_GENERATION,
-    }
+    A removed generation's models answer with its name, which is no current
+    generation, so neither its files nor its manifests are ever taken for v1's.
+    v3o's replaced weights are still v3o's: a setting or a saved Live session
+    that names them belongs to v3o, whose current model then serves it.
+    """
+
+    known = dict.fromkeys(REMOVED_V5O_MODEL_IDS, V5O_REMOVED_MODEL_GENERATION)
     known.update(dict.fromkeys(V2O_MODEL_IDS, V2O_MODEL_GENERATION))
+    known.update(
+        dict.fromkeys((*V3O_MODEL_IDS, *REPLACED_V3O_MODEL_IDS), V3O_MODEL_GENERATION)
+    )
     return known.get(str(model_id), V1_MODEL_GENERATION)
 
 

@@ -9,7 +9,6 @@ from dataclasses import dataclass, replace
 from aqt import gui_hooks, mw
 from aqt.utils import qconnect, tooltip
 
-from ..adaptive_retention import AdaptiveRetentionSettings
 from ..addon_config import (
     addon_config_for_mw,
     configured_runtime_model_id,
@@ -31,6 +30,7 @@ from ..live_review_bridge import (
     LiveReviewBridgeSession,
     LiveReviewDeckUndoError,
     create_live_review_bridge_with_candidates,
+    latest_undo_step,
 )
 from ..live_review_engine import LivePredictionStatus, LiveReviewSettings
 from ..live_review_history import (
@@ -101,10 +101,9 @@ _UNDO_DURING_EXHAUSTION_MESSAGE = (
     "Live Session to reload RWKV state."
 )
 _UNDO_DECK_RECONCILIATION_MESSAGE = (
-    "Anki applied Undo, but RWKV Live Session could not safely repair its "
-    "temporary filtered deck without changing Anki's undo history. The Live "
-    "Session was stopped and the review Undo was preserved. Start a new Live "
-    "Session to continue."
+    "Anki applied Undo, but the Live deck does not hold cards that this RWKV Live "
+    "Session chose. The Live Session was stopped and the review Undo was "
+    "preserved. Start a new Live Session to continue."
 )
 _UNCLASSIFIED_REVIEWER_EXIT_MESSAGE = (
     "RWKV Live Session ended when Anki left the review screen before a normal "
@@ -287,10 +286,10 @@ def show_active_review_prototype(
     review_limit: int | None = None,
     minimum_review_limit: int = 0,
     limit_unit: str = LIMIT_UNIT_REVIEWS,
+    finish_same_day_repeats: bool = False,
     order_index: int | None = None,
     same_day_only: bool = False,
     extra_search: str | None = None,
-    adaptive_retention_settings: AdaptiveRetentionSettings | None = None,
     random_card_percent: float = 0.0,
 ) -> None:
     if mw.col is None:
@@ -308,13 +307,13 @@ def show_active_review_prototype(
             review_limit=review_limit,
             minimum_review_limit=int(minimum_review_limit),
             limit_unit=limit_unit,
+            finish_same_day_repeats=bool(finish_same_day_repeats),
             minimum_retention_extra_quantum=minimum_review_widening_extra(config),
             order_index=(
                 int(FilteredDeckOrder.RETRIEVABILITY_ASCENDING)
                 if order_index is None
                 else int(order_index)
             ),
-            adaptive_retention=adaptive_retention_settings,
             random_card_percent=0.0 if same_day_only else random_card_percent,
         ),
         retentions=retentions,
@@ -378,7 +377,6 @@ def _start_active_review_from_request(request: _LiveReviewStartRequest) -> None:
             retentions=request.retentions,
             same_day_only=request.same_day_only,
             extra_search=request.extra_search,
-            adaptive_retention_settings=request.settings.adaptive_retention,
             defer_initial_prediction=True,
         )
         # Retain operation ownership across the runner's final cancellation
@@ -833,6 +831,7 @@ def _on_reviewer_did_answer_card(_reviewer, card, ease: int) -> None:
     if _active_session is None or mw.col is None:
         return
     minimum_retention_extra_before = _current_minimum_retention_extra(_active_session)
+    finishing_before = _session_finishing_same_day_repeats(_active_session)
     try:
         session = _active_session
         coordinator = _active_prediction_coordinator
@@ -907,6 +906,15 @@ def _on_reviewer_did_answer_card(_reviewer, card, ease: int) -> None:
         return
     _clear_live_review_redo_block()
     if result.status == LiveBridgeStatus.REFILLED:
+        if not finishing_before and _session_finishing_same_day_repeats(session):
+            _record_live_review_trace(
+                "same_day_repeats_continue",
+                phase="answer_applied",
+                session=session,
+                reviews_done=_session_reviews_done(session),
+                cards_done=_session_cards_done(session),
+            )
+            tooltip(LIVE_FINISHING_SAME_DAY_REPEATS_TOOLTIP, parent=mw)
         _expect_live_review_question()
         _update_live_review_status_overlay()
         _schedule_live_review_reviewer_reload()
@@ -931,8 +939,11 @@ def _on_reviewer_did_answer_card(_reviewer, card, ease: int) -> None:
             show_quiet_info(message, title=_LIVE_SESSION_TITLE, parent=mw)
         return
     elif result.status == LiveBridgeStatus.EMPTY:
+        if _session_finishing_same_day_repeats(session):
+            _finish_live_review_same_day_repeats(session)
+            return
         request = _active_start_request
-        merge_undo_target = _current_undo_step(mw.col)
+        merge_undo_target = latest_undo_step(mw.col)
         _hide_live_review_status_overlay()
         _schedule_live_review_exhaustion_refresh(
             request,
@@ -995,14 +1006,9 @@ def _on_state_did_undo(_changes) -> None:
         result = _active_session.handle_undo(
             mw.col,
             undo_process=coordinator.undo_last_process,
+            undone_step=int(getattr(_changes, "counter", 0)),
             rollback_review=rollback_live_history,
-            stale_recheck=(
-                lambda checked_card_ids, needed_count: _recheck_stale_live_candidates(
-                    _active_session,
-                    checked_card_ids=checked_card_ids,
-                    needed_count=needed_count,
-                )
-            ),
+            readd_candidates=coordinator.readd_candidates,
         )
         _record_live_review_trace(
             "undo_result",
@@ -1014,7 +1020,7 @@ def _on_state_did_undo(_changes) -> None:
         )
         # Compatibility fallback for test doubles or an older bridge object
         # that accepts but does not invoke the callback. The production bridge
-        # performs this before any undo-time refill or prediction.
+        # performs this itself.
         if (
             result.undone_review_id is not None
             and result.status != LiveBridgeStatus.PAUSED_FOR_UNDO
@@ -1076,11 +1082,6 @@ def _on_state_did_undo(_changes) -> None:
             title=_LIVE_SESSION_TITLE,
             parent=mw,
         )
-    elif result.status == LiveBridgeStatus.EMPTY:
-        request = _active_start_request
-        _hide_live_review_status_overlay()
-        _schedule_live_review_exhaustion_refresh(request)
-        return
     elif result.status == LiveBridgeStatus.TRACKED_DECK_UNAVAILABLE:
         _hide_live_review_status_overlay()
         shown = _clear_active_session_after_stop_with_options(
@@ -1152,6 +1153,88 @@ def _on_operation_did_execute(_changes, _handler) -> None:
 def _on_undo_state_did_change(_info) -> None:
     if _live_redo_block is not None:
         _disable_redo_action()
+    _follow_live_deck_change()
+
+
+def _follow_live_deck_change() -> None:
+    """Fill up the Live deck after Bury, Suspend and the like, or follow their Undo.
+
+    Anki reports every operation here before it asks for the next card, so the
+    reviewer finds the new card as it does after an answer.
+    """
+
+    session = _active_session
+    coordinator = _active_prediction_coordinator
+    if (
+        session is None
+        or coordinator is None
+        or mw.col is None
+        or _live_exhaustion_refresh_pending
+        or not getattr(session, "active", False)
+    ):
+        return
+    try:
+        result = session.follow_deck_change(
+            mw.col,
+            refresh_predictions_before_refill=(
+                lambda: _refresh_live_predictions_before_refill(session, coordinator)
+            ),
+            stale_recheck=(
+                lambda checked_card_ids, needed_count: _recheck_stale_live_candidates(
+                    session,
+                    checked_card_ids=checked_card_ids,
+                    needed_count=needed_count,
+                )
+            ),
+        )
+    except Exception as exc:
+        _stop_live_review_session(mw.col, show_retention=False)
+        show_web_warning(
+            "RWKV Live Session stopped because its filtered deck could not be filled "
+            f"up after a card had left it: {exc}",
+            title=_LIVE_SESSION_TITLE,
+            parent=mw,
+        )
+        return
+    if result.status == LiveBridgeStatus.IGNORED:
+        return
+    _record_live_review_trace(
+        "deck_change_followed",
+        phase="deck_changed",
+        session=session,
+        status=getattr(result.status, "value", str(result.status)),
+        buffered_card_ids=list(result.buffered_card_ids),
+    )
+    if result.status != LiveBridgeStatus.EMPTY:
+        _update_live_review_status_overlay()
+        return
+    if _session_finishing_same_day_repeats(session):
+        _finish_live_review_same_day_repeats(session)
+        return
+    _hide_live_review_status_overlay()
+    _schedule_live_review_exhaustion_refresh(
+        _active_start_request,
+        merge_undo_target=latest_undo_step(mw.col),
+    )
+    _schedule_leaving_the_question(session)
+
+
+def _schedule_leaving_the_question(session) -> None:
+    """Let the reviewer move on when another window is in front.
+
+    Anki waits for the main window's focus before it asks for the next card. The
+    full recheck waits for the page that follows, and would run out of time.
+    """
+
+    def leave() -> None:
+        if (
+            _active_session is session
+            and _live_exhaustion_refresh_pending
+            and getattr(mw, "state", None) == "review"
+        ):
+            mw.reviewer.nextCard()
+
+    _schedule_live_exhaustion_timer(0, leave)
 
 
 def _answer_clock_message(coordinator, card) -> str | None:
@@ -1205,6 +1288,12 @@ def _recheck_stale_live_candidates(
     coordinator = _active_prediction_coordinator
     if session is None or coordinator is None or not getattr(session, "active", False):
         return False
+    if _session_finishing_same_day_repeats(session):
+        # Past a card maximum (∞) only this session's same-day repeats can
+        # come back, and EMPTY ends the session: predict all of them first.
+        return coordinator.recheck_same_day_repeats(
+            checked_card_ids=checked_card_ids,
+        ).found_eligible
     # Each quiet pass is an expansion beyond the ordinary post-answer refresh,
     # not a repeat of it. Native membership IDs cross the worker boundary only
     # here, after the compact normal result proved insufficient.
@@ -1215,6 +1304,34 @@ def _recheck_stale_live_candidates(
         max_batches=1,
     )
     return result.found_eligible
+
+
+def _finish_live_review_same_day_repeats(session) -> None:
+    """End a session past its card maximum once no same-day repeat is due (∞).
+
+    The check before EMPTY predicted every same-day repeat of this session's
+    cards. A full exhaustion refresh does not follow: it looks for new cards.
+    """
+
+    _record_live_review_trace(
+        "same_day_repeats_finished",
+        phase="terminating",
+        session=session,
+        reviews_done=_session_reviews_done(session),
+        cards_done=_session_cards_done(session),
+    )
+    _hide_live_review_status_overlay()
+    message = _same_day_repeats_finished_message(session)
+    tooltip(
+        "RWKV Live Session has no same-day reviews left for cards reviewed this session.",
+        parent=mw,
+    )
+    shown = _clear_active_session_after_stop_with_options(
+        show_retention=True,
+        retention_message=message,
+    )
+    if not shown:
+        show_quiet_info(message, title=_LIVE_SESSION_TITLE, parent=mw)
 
 
 def _clear_active_session_after_stop(*, preserve_start_request: bool = False) -> None:
@@ -1364,6 +1481,9 @@ def _live_review_history_context(
         review_limit=settings.review_limit if settings is not None else None,
         minimum_review_limit=(int(settings.minimum_review_limit) if settings is not None else 0),
         limit_unit=settings.limit_unit if settings is not None else LIMIT_UNIT_REVIEWS,
+        finish_same_day_repeats=(
+            bool(settings.finish_same_day_repeats) if settings is not None else False
+        ),
         order_index=int(settings.order_index) if settings is not None else None,
         model_id=configured_runtime_model_id(config),
         fsrs_comparison_enabled=bool(getattr(session, "fsrs_comparison_enabled", True)),
@@ -1470,6 +1590,23 @@ def _review_limit_reached_message(
         return f"Maximum review limit reached. Nice work - you completed {reviews}."
     cards = _counted(_count_or_zero(cards_done), "card")
     return f"Maximum card limit reached. Nice work - you completed {reviews} of {cards}."
+
+
+LIVE_FINISHING_SAME_DAY_REPEATS_TOOLTIP = (
+    "RWKV Live Session maximum card limit reached. Continuing until there are no "
+    "same-day reviews available for cards reviewed this session."
+)
+
+
+def _same_day_repeats_finished_message(session) -> str:
+    """Report the end of a session that went on past its card maximum (∞)."""
+
+    reviews = _counted(_session_reviews_done(session), "RWKV Live review")
+    cards = _counted(_session_cards_done(session), "card")
+    return (
+        "Maximum card limit reached, and there are no same-day reviews available "
+        f"for cards reviewed this session. Nice work - you completed {reviews} of {cards}."
+    )
 
 
 def _live_exhaustion_complete_message(session) -> str:
@@ -1909,7 +2046,6 @@ def _refresh_live_review_after_exhaustion(
             retentions=request.retentions,
             same_day_only=request.same_day_only,
             extra_search=request.extra_search,
-            adaptive_retention_settings=request.settings.adaptive_retention,
             target_timestamp_seconds=refresh_target_timestamp_seconds,
             defer_prediction=True,
         )
@@ -1982,7 +2118,7 @@ def _refresh_live_review_after_exhaustion(
                 mw.col,
                 list(bootstrap.candidates),
                 merge_undo_target=merge_undo_target,
-                merge_undo=merge_undo_target is not None,
+                merge_undo=True,
                 candidate_universe_prepared=True,
             )
 
@@ -2182,11 +2318,34 @@ def _live_review_status_text(
         return "", "hidden"
     if not getattr(session, "active", False):
         return "", "hidden"
-    if _show_remaining_card_count_enabled():
+    # Past the maximum nothing is left to count down: the ∞ badge says why
+    # the session goes on.
+    if _show_remaining_card_count_enabled() and not _session_finishing_same_day_repeats(session):
         remaining = _live_review_remaining_count(session)
         if remaining is not None:
             return f"RWKV Live\n{remaining:>4} left", "active"
     return "RWKV Live", "active"
+
+
+LIVE_FINISHING_SAME_DAY_REPEATS_BADGE = "∞"
+LIVE_FINISHING_SAME_DAY_REPEATS_LABEL = "Past the maximum: same-day reviews of this session's cards"
+
+
+def _session_finishing_same_day_repeats(session) -> bool:
+    try:
+        return bool(getattr(session, "finishing_same_day_repeats", False))
+    except Exception:
+        return False
+
+
+def _live_review_expansion_status_label(
+    session: LiveReviewBridgeSession | None,
+) -> str:
+    """The spoken name of the small badge, where its text is only symbols."""
+
+    if _live_review_expansion_status_text(session) == LIVE_FINISHING_SAME_DAY_REPEATS_BADGE:
+        return LIVE_FINISHING_SAME_DAY_REPEATS_LABEL
+    return ""
 
 
 def _live_review_expansion_status_text(
@@ -2194,6 +2353,9 @@ def _live_review_expansion_status_text(
 ) -> str:
     if session is None or not getattr(session, "active", False):
         return ""
+    if _session_finishing_same_day_repeats(session):
+        # The minimum cannot exceed the maximum, so no widening is active here.
+        return LIVE_FINISHING_SAME_DAY_REPEATS_BADGE
     engine = getattr(session, "engine", None)
     try:
         expansion = float(getattr(engine, "minimum_retention_extra", 0.0))
@@ -2231,7 +2393,12 @@ def _live_review_remaining_count(session: LiveReviewBridgeSession) -> int | None
 def _update_live_review_status_overlay() -> None:
     text, kind = _live_review_status_text(_active_session)
     expansion_text = _live_review_expansion_status_text(_active_session)
-    _set_live_review_status_overlay(text, kind=kind, expansion_text=expansion_text)
+    _set_live_review_status_overlay(
+        text,
+        kind=kind,
+        expansion_text=expansion_text,
+        expansion_label=_live_review_expansion_status_label(_active_session),
+    )
 
 
 def _hide_live_review_status_overlay() -> None:
@@ -2243,18 +2410,20 @@ def _set_live_review_status_overlay(
     *,
     kind: str,
     expansion_text: str = "",
+    expansion_label: str = "",
 ) -> None:
     web = getattr(getattr(mw, "reviewer", None), "web", None)
     if web is None or not hasattr(web, "eval"):
         return
-    payload = json.dumps(
-        {
-            "text": _live_review_status_display_text(text),
-            "kind": kind,
-            "expansion_text": _live_review_status_display_text(expansion_text),
-        },
-        ensure_ascii=True,
-    )
+    status = {
+        "text": _live_review_status_display_text(text),
+        "kind": kind,
+        "expansion_text": _live_review_status_display_text(expansion_text),
+    }
+    if expansion_label:
+        # Each update replaces every prop, so an omitted label is cleared.
+        status["expansion_label"] = expansion_label
+    payload = json.dumps(status, ensure_ascii=True)
     # The reviewer content hook loads the frontend once per document. Review
     # answers send only a tiny presentation snapshot, never the compiled bundle.
     js = (
@@ -2382,16 +2551,6 @@ def _anki_redo_available() -> bool:
         return bool(getattr(mw.col.undo_status(), "redo", None))
     except Exception:
         return False
-
-
-def _current_undo_step(col) -> int | None:
-    if col is None:
-        return None
-    try:
-        step = getattr(col.undo_status(), "last_step", None)
-        return None if step is None else int(step)
-    except Exception:
-        return None
 
 
 def _refresh_live_predictions_before_refill(

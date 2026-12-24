@@ -353,6 +353,9 @@ def run_predict_many_speed_test(
                     durations.append(elapsed)
                     completed += 1
                     progress.update(completed, total, label)
+                # RWKV-SRS may have moved the runtime to FP32 arithmetic while
+                # these cycles ran; such timings are not this mode's.
+                session.require_requested_arithmetic()
             finally:
                 session.close()
             measurements.append(
@@ -545,6 +548,7 @@ def run_live_prediction_speed_test(
             )
             durations.append(elapsed)
             progress.update(repetition + 1, total, label)
+        session.require_requested_arithmetic()
     finally:
         session.close()
 

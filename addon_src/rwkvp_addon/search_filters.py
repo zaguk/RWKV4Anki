@@ -21,6 +21,17 @@ def required_search_with_filter(base_search: str, extra_search: str | None = Non
     return f"{base} ({extra})"
 
 
+def filter_or_reviewed_today(extra_search: str | None) -> str:
+    """Return a user filter that also lets in every card reviewed today.
+
+    The result is one filter for ``required_search_with_filter``, whose brackets
+    keep the OR inside the source deck / active-card constraints. Without a
+    filter nothing is left out, so there is nothing to add.
+    """
+    extra = str(extra_search or "").strip()
+    return f"({extra}) OR rated:1" if extra else ""
+
+
 def candidate_filter_count_label(count: int) -> str:
     suffix = "card" if int(count) == 1 else "cards"
     return f"{int(count)} {suffix}"

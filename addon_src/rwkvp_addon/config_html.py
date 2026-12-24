@@ -13,6 +13,7 @@ from .addon_config import (
     MODEL_CONFIG_KEY,
     MODEL_GENERATION_CONFIG_KEY,
     PREDICT_MANY_MODE_CONFIG_KEY,
+    PROCESS_MANY_MODE_CONFIG_KEY,
     configured_model_generation,
     webview_popup_control_mode,
 )
@@ -20,15 +21,16 @@ from .addon_version import installed_addon_version_label
 from .config_options import CONFIG_OPTIONS, CONFIG_SECTIONS, ConfigOption
 from .model_generation import (
     MODEL_GENERATIONS,
-    V2O_MODEL_GENERATION,
-    V5O_MODEL_GENERATION,
-    model_generation_choice_label,
-    model_generation_deprecation_notice,
     model_generation_label,
     model_generation_supports_curves,
 )
+from .model_storage import default_model_id_for_generation
 from .review_type_normalization import parse_cutoff_datetime
-from .rwkv_performance_modes import prediction_mode_label
+from .rwkv_performance_modes import (
+    available_predict_many_modes,
+    available_process_many_modes,
+    prediction_mode_label,
+)
 from .settings_view import settings_pages
 from .setup_faq_html import setup_faq_items
 from .svelte_ui import render_svelte_document
@@ -119,6 +121,7 @@ _COMPARISON_BUTTON_LABELS = {
     "deleted-reviews": "Compare On vs. Off",
     "state-precision": "Compare FP16 vs FP32",
     "gpu-math": "Compare Predictions",
+    "gpu-details": "Show Details",
 }
 
 
@@ -150,6 +153,29 @@ def _model_choices_by_generation(
     }
 
 
+def _preferred_models(
+    choices: Mapping[str, Sequence[str]],
+    saved_model_by_generation: Mapping[str, str | None] | None,
+) -> dict[str, str]:
+    """The model Settings selects when the user switches to each generation.
+
+    The model of that generation's saved checkpoint, so switching back reuses
+    it; else the generation's default, as ``configured_model_id`` and Guided
+    Setup choose; else its first model (v3o goal D27).
+    """
+
+    saved = saved_model_by_generation or {}
+    preferred: dict[str, str] = {}
+    for generation, models in choices.items():
+        candidates = (saved.get(generation), default_model_id_for_generation(generation))
+        chosen = next((model for model in candidates if model in models), None)
+        if chosen is None and models:
+            chosen = models[0]
+        if chosen is not None:
+            preferred[generation] = str(chosen)
+    return preferred
+
+
 def build_settings_payload(
     config: Mapping[str, Any],
     *,
@@ -161,14 +187,22 @@ def build_settings_payload(
     apply_enabled: bool = False,
     model_choices_by_generation: Mapping[str, Sequence[str]] | None = None,
     version_label: str | None = None,
+    gpu_by_generation: Mapping[str, tuple[bool, bool]] | None = None,
+    saved_model_by_generation: Mapping[str, str | None] | None = None,
 ) -> dict[str, Any]:
     """Build the Settings screen data.
 
     ``version_label`` defaults to the installed add-on's version, shown at the
-    right of the Settings tab bar.
+    right of the Settings tab bar. ``gpu_by_generation`` holds each
+    generation's own GPU answer, (predict, process); a generation it leaves
+    out has the machine's (v3o goal D12). ``saved_model_by_generation`` holds
+    the model of each generation's saved checkpoint (D27).
     """
 
     generation_model_choices = _model_choices_by_generation(choices, model_choices_by_generation)
+    generation_gpu = _gpu_by_generation(
+        predict_gpu_available, process_gpu_available, gpu_by_generation,
+    )
     rendered_choices = dict(choices)
     rendered_choices[(MODEL_CONFIG_KEY,)] = generation_model_choices[
         configured_model_generation(config)
@@ -187,6 +221,7 @@ def build_settings_payload(
             capability_note=_capability_note(
                 predict_gpu_available=predict_gpu_available,
                 process_gpu_available=process_gpu_available,
+                gpu_by_generation=generation_gpu,
             ),
             choice_label=_choice_label,
             datetime_parts=_datetime_control_parts,
@@ -199,6 +234,22 @@ def build_settings_payload(
         "applyEnabled": bool(apply_enabled),
         "checkpointUsable": bool(checkpoint_usable),
         "modelChoices": generation_model_choices,
+        # The model a switch to each generation selects (D27).
+        "preferredModels": _preferred_models(
+            generation_model_choices, saved_model_by_generation,
+        ),
+        # The GPU modes each generation can run on this machine (D12).
+        "modeChoices": {
+            generation: {
+                option_path_name((PREDICT_MANY_MODE_CONFIG_KEY,)): list(
+                    available_predict_many_modes(gpu_available=predict)
+                ),
+                option_path_name((PROCESS_MANY_MODE_CONFIG_KEY,)): list(
+                    available_process_many_modes(gpu_available=process)
+                ),
+            }
+            for generation, (predict, process) in generation_gpu.items()
+        },
         "speedLabels": _SPEED_BUTTON_LABELS,
         "comparisonLabels": _COMPARISON_BUTTON_LABELS,
         "keys": {
@@ -207,8 +258,6 @@ def build_settings_payload(
             "generation": MODEL_GENERATION_CONFIG_KEY,
             "predictionMode": PREDICT_MANY_MODE_CONFIG_KEY,
             "predictionRefreshLimit": LIVE_REVIEW_PREDICTION_REFRESH_LIMIT_CONFIG_KEY,
-            "v5": V5O_MODEL_GENERATION,
-            "v2o": V2O_MODEL_GENERATION,
             "generationLabels": {
                 generation: model_generation_label(generation)
                 for generation in MODEL_GENERATIONS
@@ -218,12 +267,6 @@ def build_settings_payload(
                 generation for generation in MODEL_GENERATIONS
                 if model_generation_supports_curves(generation)
             ],
-            # Shown under RWKV Generation while a deprecated generation is selected.
-            "generationDeprecationNotes": {
-                generation: note
-                for generation in MODEL_GENERATIONS
-                if (note := model_generation_deprecation_notice(generation, in_settings=True))
-            },
         },
         "faq": setup_faq_items(),
         "version": version_label if version_label is not None else installed_addon_version_label(),
@@ -242,6 +285,8 @@ def render_config_html(
     generation: int = 1,
     model_choices_by_generation: Mapping[str, Sequence[str]] | None = None,
     version_label: str | None = None,
+    gpu_by_generation: Mapping[str, tuple[bool, bool]] | None = None,
+    saved_model_by_generation: Mapping[str, str | None] | None = None,
 ) -> str:
     data = build_settings_payload(
         config,
@@ -253,6 +298,8 @@ def render_config_html(
         apply_enabled=apply_enabled,
         model_choices_by_generation=model_choices_by_generation,
         version_label=version_label,
+        gpu_by_generation=gpu_by_generation,
+        saved_model_by_generation=saved_model_by_generation,
     )
     return render_svelte_document(
         "settings",
@@ -408,15 +455,51 @@ def _set_path(config: dict[str, Any], path: tuple[str, ...], value: Any) -> None
 
 def _choice_label(value: str) -> str:
     if value.casefold() in MODEL_GENERATIONS:
-        return model_generation_choice_label(value)
+        return model_generation_label(value)
     return prediction_mode_label(value)
 
 
-def _capability_note(*, predict_gpu_available: bool, process_gpu_available: bool) -> str:
+def _gpu_by_generation(
+    predict_gpu_available: bool,
+    process_gpu_available: bool,
+    gpu_by_generation: Mapping[str, tuple[bool, bool]] | None,
+) -> dict[str, tuple[bool, bool]]:
+    machine = (bool(predict_gpu_available), bool(process_gpu_available))
+    configured = gpu_by_generation or {}
+    return {
+        generation: tuple(bool(value) for value in configured.get(generation, machine))
+        for generation in MODEL_GENERATIONS
+    }
+
+
+def _capability_note(
+    *,
+    predict_gpu_available: bool,
+    process_gpu_available: bool,
+    gpu_by_generation: Mapping[str, tuple[bool, bool]] | None = None,
+) -> str:
     if predict_gpu_available and process_gpu_available:
-        return "Compatible GPU acceleration is available for State Building and Predictions."
-    if predict_gpu_available:
-        return "GPU acceleration is available for Predictions, but not State Building."
-    if process_gpu_available:
-        return "GPU acceleration is available for State Building, but not Predictions."
-    return "No compatible GPU acceleration was detected. RWKV will use CPU Fast."
+        note = "Compatible GPU acceleration is available for State Building and Predictions."
+    elif predict_gpu_available:
+        note = "GPU acceleration is available for Predictions, but not State Building."
+    elif process_gpu_available:
+        note = "GPU acceleration is available for State Building, but not Predictions."
+    else:
+        note = "No compatible GPU acceleration was detected. RWKV will use CPU Fast."
+    # A generation whose own answer is narrower than the machine's (D12).
+    sentences = [note]
+    for generation, (predict, process) in (gpu_by_generation or {}).items():
+        jobs = [
+            job
+            for job, machine, own in (
+                ("Predictions", predict_gpu_available, predict),
+                ("State Building", process_gpu_available, process),
+            )
+            if machine and not own
+        ]
+        if jobs:
+            sentences.append(
+                f"{model_generation_label(generation)} cannot use this GPU for "
+                f"{' or '.join(jobs)} and will use CPU Fast."
+            )
+    return " ".join(sentences)

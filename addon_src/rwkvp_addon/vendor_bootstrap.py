@@ -4,6 +4,8 @@ import os
 import sys
 
 from .constants import VENDOR_ROOT, VENDOR_RUNTIME_ROOT
+from .model_generation import V2O_MODEL_GENERATION
+from .raw_collection import raw_collection_model
 from .rwkv_backend import (
     RWKV_SRS_BACKEND_ENV_VAR,
     configured_rwkv_backend,
@@ -28,9 +30,14 @@ class DependencyError(RuntimeError):
     pass
 
 
-_gpu_available_cache: dict[str, bool] = {}
-# The add-on's minimum native API: v2o (raw-collection model) needs API 81.
-REQUIRED_NATIVE_API_VERSION = 81
+# Keyed by operation (the machine-level probe) or by (generation, operation).
+_gpu_available_cache: dict[object, bool] = {}
+# The add-on's minimum native API. API 87 refuses to save over a checkpoint file that
+# holds another state by then, and API 85 checks FP16 GPU arithmetic in v2o's and
+# v3o's Live Sessions too (v3o goal D30). Before API 84, GPU (Full FP16), the default
+# Prediction Mode, could return one constant for most cards on some GPUs (D29). v3o's
+# current model needs API 83 (D2, D14, D28); v2o alone would run on 81.
+REQUIRED_NATIVE_API_VERSION = 87
 V2O_REQUIRED_NATIVE_API_VERSION = 81
 # RWKV-SRS 0.1.2 is the first release with v2o. API 81 development builds before
 # it lack the history checks that take the collection's cards and decks.
@@ -107,6 +114,18 @@ def require_rwkv_v2o_review_batch(*, backend: str | None = None):
     inconsistent, before and after a rebuild.
     """
 
+    return require_rwkv_raw_collection_review_batch(V2O_MODEL_GENERATION, backend=backend)
+
+
+def require_rwkv_raw_collection_review_batch(
+    generation: object, *, backend: str | None = None
+):
+    """Load the transport v2o and v3o share (``V2oReviewBatch``, RWKV-SRS D12).
+
+    The native API must serve the generation: 81 for v2o, 83 for v3o.
+    """
+
+    model = raw_collection_model(generation)
     with rwkv_backend_scope(backend) as selected_backend:
         ensure_vendor_paths()
         _prepare_native_backend(selected_backend)
@@ -114,34 +133,23 @@ def require_rwkv_v2o_review_batch(*, backend: str | None = None):
             from rwkv_srs import V2oReviewBatch
             from rwkv_srs._native import native_api_version
 
-            if native_api_version() < V2O_REQUIRED_NATIVE_API_VERSION:
+            if native_api_version() < model.required_native_api:
                 raise RuntimeError(
-                    f"v2o requires RWKV-SRS native API {V2O_REQUIRED_NATIVE_API_VERSION} or newer"
+                    f"{model.generation} requires RWKV-SRS native API "
+                    f"{model.required_native_api} or newer"
                 )
             from rwkv_srs import checkpoint_history_mismatch  # noqa: F401
         except Exception as exc:  # pragma: no cover - depends on bundled native assets
+            if model.generation == V2O_MODEL_GENERATION:
+                raise DependencyError(
+                    f"v2o requires a matching RWKV-SRS {V2O_REQUIRED_RWKV_SRS_RELEASE}+ "
+                    f"(API {V2O_REQUIRED_NATIVE_API_VERSION}+) bundle."
+                ) from exc
             raise DependencyError(
-                f"v2o requires a matching RWKV-SRS {V2O_REQUIRED_RWKV_SRS_RELEASE}+ "
-                f"(API {V2O_REQUIRED_NATIVE_API_VERSION}+) bundle."
+                f"{model.generation} requires a matching RWKV-SRS bundle "
+                f"(API {model.required_native_api}+)."
             ) from exc
         return V2oReviewBatch
-
-
-def require_rwkv_v5o_review_batch(*, backend: str | None = None):
-    """Load the distinct v5o transport from a matching API 76+ native payload."""
-
-    with rwkv_backend_scope(backend) as selected_backend:
-        ensure_vendor_paths()
-        _prepare_native_backend(selected_backend)
-        try:
-            from rwkv_srs import V5oReviewBatch
-            from rwkv_srs._native import native_api_version
-
-            if native_api_version() < 76:
-                raise RuntimeError("v5o requires RWKV-SRS native API 76 or newer")
-        except Exception as exc:  # pragma: no cover - depends on bundled native assets
-            raise DependencyError("v5o requires a matching RWKV-SRS API 76+ bundle.") from exc
-        return V5oReviewBatch
 
 
 
@@ -159,6 +167,26 @@ def require_rwkv_checkpoint_history_consistency(*, backend: str | None = None):
                 "RWKV-SRS native checkpoint-history support could not be imported."
             ) from exc
         return check_checkpoint_history_consistency
+
+
+def require_rwkv_checkpoint_history_mismatch(*, backend: str | None = None):
+    """Return RWKV-SRS's runtime-free check that says what differs (v3o goal D4).
+
+    It answers ``"rows"`` or ``"catalog"``, or None when the snapshot matches.
+    Every bundle the raw-collection generations accept has it
+    (``require_rwkv_raw_collection_review_batch``).
+    """
+
+    with rwkv_backend_scope(backend) as selected_backend:
+        ensure_vendor_paths()
+        _prepare_native_backend(selected_backend)
+        try:
+            from rwkv_srs import checkpoint_history_mismatch
+        except Exception as exc:  # pragma: no cover - depends on bundled native assets
+            raise DependencyError(
+                "RWKV-SRS native checkpoint-history support could not be imported."
+            ) from exc
+        return checkpoint_history_mismatch
 
 
 def require_rwkv_probability(*, backend: str | None = None):
@@ -225,6 +253,21 @@ def rwkv_gpu_available(operation: str = "predict") -> bool:
         available = False
     _gpu_available_cache[operation] = available
     return available
+
+
+def cached_gpu_probe(key: tuple[str, str], probe) -> bool:
+    """One cached GPU probe result beside the machine-level ones.
+
+    ``probe`` runs once per key and process; an error counts as unavailable.
+    ``reset_gpu_availability_cache`` forgets these results too.
+    """
+
+    if key not in _gpu_available_cache:
+        try:
+            _gpu_available_cache[key] = bool(probe())
+        except Exception:
+            _gpu_available_cache[key] = False
+    return _gpu_available_cache[key]
 
 
 def reset_gpu_availability_cache() -> None:

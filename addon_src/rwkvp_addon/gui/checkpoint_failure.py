@@ -5,6 +5,7 @@ from collections.abc import Callable
 from aqt import mw
 
 from ..checkpoint_manager import (
+    UNUSABLE_CHECKPOINT_MESSAGE,
     CheckpointCacheBindingError,
     ContinuedCheckpointError,
     DayBoundaryChangedError,
@@ -89,6 +90,9 @@ def handle_checkpoint_failure(
                 "fall on a different day. Continuing keeps the old start of day and may "
                 "make predictions less accurate."
             )
+        elif exc.cause:
+            # What RWKV-SRS found (v3o goal D4).
+            message = f"{exc.cause} Continuing may make predictions less accurate."
         else:
             message = (
                 "The RWKV checkpoint is inconsistent with current review history. "
@@ -158,7 +162,9 @@ def require_checkpoint_for_use(parent, *, manager=None) -> bool:
         return False
     if manager.status() == "legacy":
         handle_checkpoint_failure(
-            LegacyCheckpointError("The obsolete RWKV checkpoint must be rebuilt."),
+            UnusableCheckpointError(UNUSABLE_CHECKPOINT_MESSAGE)
+            if getattr(manager, "checkpoint_is_unusable", False)
+            else LegacyCheckpointError("The obsolete RWKV checkpoint must be rebuilt."),
             lambda: None,
             parent=parent,
         )

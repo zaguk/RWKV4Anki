@@ -39,11 +39,12 @@ def value_cell(
 def report_document(
     *, title: str, subtitle: str, sections: Sequence[dict[str, Any]], notes: Sequence[str],
     card_label: str, root_classes: str, is_dark: bool, generation: int,
-    close_footer: bool = False,
+    close_footer: bool = False, footer_buttons: Sequence[dict[str, Any]] = (),
 ) -> str:
     return render_svelte_document(
         "report", dict(title=title, intro=subtitle, cardLabel=card_label,
-                       sections=list(sections), notes=list(notes), closeFooter=close_footer),
+                       sections=list(sections), notes=list(notes), closeFooter=close_footer,
+                       footerButtons=list(footer_buttons)),
         title=title, intro=subtitle, generation=generation, is_dark=is_dark, width="wide",
         root_extra_classes=root_classes,
         enter_action="dialog-close" if close_footer else None,

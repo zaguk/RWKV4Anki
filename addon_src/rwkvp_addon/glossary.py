@@ -111,12 +111,12 @@ GLOSSARY_TERMS: Mapping[str, GlossaryEntry] = {
         "The number of card predictions RWKV processes together in one operation.",
         ("batch sizes", "batch size"),
     ),
-    "rwkv-current-version": GlossaryEntry(
-        "The bundled RWKV-P model was trained with review timing measured at the end "
-        "of each answer, while Live Session predicts before the next answer begins. "
-        "Rechecking the same card immediately can therefore give the model an "
-        "unreliable near-zero elapsed time.",
-        ("current version of RWKV",),
+    "v1-just-answered": GlossaryEntry(
+        "v1 was trained with review times taken at the end of each answer, but Live "
+        "Session predicts before the next answer begins, so checking a card again at "
+        "once gives v1 an unreliable near-zero elapsed time. v2o and v3o do not have "
+        "this flaw.",
+        ("misjudge a card you have just answered",),
     ),
 }
 

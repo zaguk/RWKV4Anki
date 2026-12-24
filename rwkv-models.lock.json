@@ -25,10 +25,10 @@
       "url": "https://raw.githubusercontent.com/zaguk/rwkv-srs/8a87febc6bf24ecbe02a40da52291f2a54762bbc/tests/fixtures/models/rwkv-p-v2o/model/v2o-w1-9000.safetensors"
     },
     {
-      "generation": "v5",
-      "name": "v5o-a.safetensors",
-      "sha256": "cbd926611b31642e4041421b8cc3b8d800f0bcf5c28db39d4a852f0488d35a9d",
-      "url": "https://raw.githubusercontent.com/zaguk/rwkv-srs/1992120a130a58ff037234eca4245d90fc9937c2/tests/fixtures/models/rwkv-p-v5o/model/v5o-a.safetensors"
+      "generation": "v3o",
+      "name": "v3o-acd-sym-w1-9900.safetensors",
+      "sha256": "e7a1e11cfe7ad21320d9e58832fa2a7a15799ae2a8201e86b29b15d262ffe069",
+      "url": "https://raw.githubusercontent.com/zaguk/rwkv-srs/045217bba53dfdd96d64f80d35185c44c9080f87/tests/fixtures/models/rwkv-p-v3o/model/v3o-acd-sym-w1-9900.safetensors"
     }
   ],
   "schema_version": 2

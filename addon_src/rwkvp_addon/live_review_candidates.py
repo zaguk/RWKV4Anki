@@ -1,13 +1,9 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from typing import Any
 
-from .adaptive_retention import (
-    AdaptiveRetentionCardData,
-    AdaptiveRetentionSettings,
-)
 from .anki_api import (
     DeckRetention,
     active_card_search_for_deck,
@@ -60,8 +56,6 @@ def build_live_review_candidate_bootstrap(
     retentions: Iterable[DeckRetention] | None = None,
     same_day_only: bool = False,
     extra_search: str | None = None,
-    adaptive_retention_by_card: Mapping[int, AdaptiveRetentionCardData] | None = None,
-    adaptive_retention_settings: AdaptiveRetentionSettings | None = None,
 ) -> LiveReviewCandidateBootstrap:
     search = live_review_search_for_deck(
         col,
@@ -85,8 +79,6 @@ def build_live_review_candidate_bootstrap(
             source_deck_id=int(source_deck_id),
             card_ids=resolved_card_ids,
             retentions=resolved_retentions,
-            adaptive_retention_by_card=adaptive_retention_by_card,
-            adaptive_retention_settings=adaptive_retention_settings,
         )
     )
     return LiveReviewCandidateBootstrap(
@@ -103,8 +95,6 @@ def live_review_candidates_for_card_ids(
     source_deck_id: int,
     card_ids: Iterable[int],
     retentions: Iterable[DeckRetention],
-    adaptive_retention_by_card: Mapping[int, AdaptiveRetentionCardData] | None = None,
-    adaptive_retention_settings: AdaptiveRetentionSettings | None = None,
 ) -> list[LiveReviewCandidate]:
     card_id_list = [int(card_id) for card_id in card_ids]
     if not card_id_list:
@@ -112,9 +102,6 @@ def live_review_candidates_for_card_ids(
 
     schedule_infos = card_schedule_info_for_ids(col, card_id_list)
     retention_by_deck = {int(retention.deck_id): retention for retention in retentions}
-    adaptive_by_card = {
-        int(key): value for key, value in (adaptive_retention_by_card or {}).items()
-    }
     rows: list[
         tuple[
             int,
@@ -122,7 +109,6 @@ def live_review_candidates_for_card_ids(
             float,
             float,
             FilteredDeckSortInfo,
-            AdaptiveRetentionCardData | None,
         ]
     ] = []
     for card_id in card_id_list:
@@ -153,7 +139,6 @@ def live_review_candidates_for_card_ids(
                     card_id=card_id,
                     modified_secs=schedule_info.modified_secs,
                 ),
-                adaptive_by_card.get(card_id),
             )
         )
 
@@ -165,11 +150,6 @@ def live_review_candidates_for_card_ids(
             same_day_desired_retention=same_day_desired_retention,
             predicted_retrievability=UNPREDICTED_RETRIEVABILITY,
             sort_info=sort_info,
-            rwkv_stability_days=(
-                adaptive_data.rwkv_stability_days if adaptive_data else None
-            ),
-            fsrs_difficulty=adaptive_data.fsrs_difficulty if adaptive_data else None,
-            adaptive_retention=adaptive_retention_settings,
         )
         for (
             card_id,
@@ -177,32 +157,8 @@ def live_review_candidates_for_card_ids(
             desired_retention,
             same_day_desired_retention,
             sort_info,
-            adaptive_data,
         ) in rows
     ]
-
-
-def live_review_candidates_with_adaptive_retention(
-    candidates: Iterable[LiveReviewCandidate],
-    *,
-    adaptive_retention_by_card: Mapping[int, AdaptiveRetentionCardData],
-    adaptive_retention_settings: AdaptiveRetentionSettings | None,
-) -> tuple[LiveReviewCandidate, ...]:
-    adaptive_by_card = {
-        int(card_id): data for card_id, data in adaptive_retention_by_card.items()
-    }
-    return tuple(
-        replace(
-            candidate,
-            rwkv_stability_days=(
-                adaptive_data.rwkv_stability_days if adaptive_data else None
-            ),
-            fsrs_difficulty=adaptive_data.fsrs_difficulty if adaptive_data else None,
-            adaptive_retention=adaptive_retention_settings,
-        )
-        for candidate in candidates
-        for adaptive_data in (adaptive_by_card.get(int(candidate.card_id)),)
-    )
 
 
 def predict_live_review_candidates(

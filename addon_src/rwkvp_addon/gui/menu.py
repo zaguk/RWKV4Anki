@@ -37,10 +37,8 @@ from ..checkpoint_manager import InconsistentCheckpointError
 from ..checkpoint_storage import (
     BENCHMARK_PROCESS_MANY_SPEED_TOLERANCE,
     UNMEASURED_PROCESS_MANY_REVIEWS_PER_MINUTE,
-    RustCheckpointStorageEstimate,
     estimate_checkpoint_processing_time_from_benchmark,
     estimate_rust_checkpoint_processing_time,
-    estimate_rust_checkpoint_storage,
     format_processing_time_range,
     format_storage_bytes,
 )
@@ -48,9 +46,10 @@ from ..dataset_export import (
     initialize_or_update_checkpoint_from_load,
     load_review_data_for_checkpoint,
 )
-from ..generation_deprecation import (
-    mark_deprecation_notice_seen_for_profile,
-    pending_deprecation_notice_for_mw,
+from ..generation_removal import (
+    delete_removed_generation_state_for_profile,
+    pending_removal_notice_for_mw,
+    store_replacement_generation_for_mw,
 )
 from ..initial_setup import initial_setup_seen_for_mw
 from ..process_speed_cache import (
@@ -124,14 +123,15 @@ _RWKV_MENU_REBUILD_TITLE = "🔴 RWKV"
 _INITIAL_SETUP_DELAY_MS = 1_500
 _initial_setup_pending_profile: str | None = None
 _initial_setup_offered_profile: str | None = None
-_deprecation_notice_pending_profile: str | None = None
-_deprecation_notice_shown_profile: str | None = None
+_removal_notice_pending_profile: str | None = None
+_removal_notice_shown_profile: str | None = None
 
 
 @dataclass(frozen=True)
 class _CheckpointBuildPlan:
     review_load: object
-    storage_estimate: RustCheckpointStorageEstimate | None
+    # None when the confirmation, which shows it, is turned off.
+    expected_checkpoint_bytes: int | None = None
 
 
 def _add_top_level_mode_actions(menu: QMenu, mode: RetrievabilityMode) -> None:
@@ -280,19 +280,21 @@ def setup_menu() -> None:
         prune_windows_native_cache_at_startup()
     _register_addon_lifecycle_hooks()
     gui_hooks.profile_did_open.append(_remember_initial_model_generation)
+    gui_hooks.profile_did_open.append(_delete_removed_generation_state)
     gui_hooks.profile_did_open.append(_remember_checkpoint_state_precision)
     gui_hooks.profile_did_open.append(refresh_menu_state)
     gui_hooks.profile_did_open.append(_schedule_initial_setup)
-    gui_hooks.profile_did_open.append(_schedule_generation_deprecation_notice)
+    gui_hooks.profile_did_open.append(_schedule_generation_removal_notice)
     gui_hooks.profile_will_close.append(_on_profile_will_close)
     _remember_initial_model_generation()
+    _delete_removed_generation_state()
     _remember_checkpoint_state_precision()
     refresh_menu_state()
     # Add-ons normally register profile_did_open before Anki opens a profile,
     # but reloads and newer startup sequences can initialize us afterward.
     # The schedulers are idempotent, so eagerly checking closes that race.
     _schedule_initial_setup()
-    _schedule_generation_deprecation_notice()
+    _schedule_generation_removal_notice()
 
 
 
@@ -351,11 +353,11 @@ def _on_addon_manager_will_install_addon(_manager, addon_id: str) -> None:
 
 def _on_profile_will_close() -> None:
     global _initial_setup_offered_profile, _initial_setup_pending_profile
-    global _deprecation_notice_pending_profile, _deprecation_notice_shown_profile
+    global _removal_notice_pending_profile, _removal_notice_shown_profile
     _initial_setup_pending_profile = None
     _initial_setup_offered_profile = None
-    _deprecation_notice_pending_profile = None
-    _deprecation_notice_shown_profile = None
+    _removal_notice_pending_profile = None
+    _removal_notice_shown_profile = None
     _release_all_runtime_state()
 
 
@@ -369,6 +371,20 @@ def _remember_initial_model_generation() -> None:
 
     with suppress(Exception):
         remember_initial_model_generation_for_mw(mw)
+
+
+def _delete_removed_generation_state() -> None:
+    """Delete the opened profile's checkpoints of removed generations (v5o).
+
+    It runs after the starting generation is stored, because an installation
+    that never saved its settings counts those checkpoints as earlier use. A
+    failure must not break startup; the next profile open tries again.
+    """
+
+    with suppress(Exception):
+        if mw.col is None:
+            return
+        delete_removed_generation_state_for_profile(profile_name(mw))
 
 
 def _remember_checkpoint_state_precision() -> None:
@@ -440,51 +456,52 @@ def _schedule_initial_setup() -> None:
     )
 
 
-def _schedule_generation_deprecation_notice() -> None:
-    """Tell someone on a deprecated generation once per profile, after startup settles.
+def _schedule_generation_removal_notice() -> None:
+    """Tell an installation whose setting named a removed generation, after startup settles.
 
-    It waits for a later profile open while first-run Guided Setup is still due,
-    so the two never open together. The profile records the notice when it is
-    closed; a failure to read or write that record must not break startup.
+    It is shown once: closing it stores the generation now in use. It waits for
+    a later profile open while first-run Guided Setup is still due, so the two
+    never open together. A failure to read or store the setting must not break
+    startup; the notice then comes again at the next profile open.
     """
 
-    global _deprecation_notice_pending_profile
+    global _removal_notice_pending_profile
     if mw.col is None:
         return
     opened_profile = profile_name(mw)
-    if opened_profile in (_deprecation_notice_pending_profile, _deprecation_notice_shown_profile):
+    if opened_profile in (_removal_notice_pending_profile, _removal_notice_shown_profile):
         return
     try:
-        if pending_deprecation_notice_for_mw(mw) is None or not initial_setup_seen_for_mw(mw):
+        if pending_removal_notice_for_mw(mw) is None or not initial_setup_seen_for_mw(mw):
             return
     except Exception:
         return
-    _deprecation_notice_pending_profile = opened_profile
+    _removal_notice_pending_profile = opened_profile
 
     def show_if_still_current() -> None:
-        global _deprecation_notice_pending_profile, _deprecation_notice_shown_profile
-        if _deprecation_notice_pending_profile == opened_profile:
-            _deprecation_notice_pending_profile = None
+        global _removal_notice_pending_profile, _removal_notice_shown_profile
+        if _removal_notice_pending_profile == opened_profile:
+            _removal_notice_pending_profile = None
         if mw.col is None or profile_name(mw) != opened_profile:
             return
         try:
-            # Read again: the generation may have been changed in the meantime.
-            notice = pending_deprecation_notice_for_mw(mw)
+            # Read again: Settings may have stored another generation meanwhile.
+            notice = pending_removal_notice_for_mw(mw)
         except Exception:
             return
         if notice is None:
             return
-        generation, message = notice
+        _generation, message = notice
 
-        def remember() -> None:
+        def store_replacement() -> None:
             with suppress(Exception):
-                mark_deprecation_notice_seen_for_profile(opened_profile, generation)
+                store_replacement_generation_for_mw(mw)
 
         try:
-            show_web_info(message, title="RWKV", parent=mw, on_closed=remember)
+            show_web_info(message, title="RWKV", parent=mw, on_closed=store_replacement)
         except Exception:
             return
-        _deprecation_notice_shown_profile = opened_profile
+        _removal_notice_shown_profile = opened_profile
 
     mw.progress.single_shot(
         _INITIAL_SETUP_DELAY_MS,
@@ -656,7 +673,7 @@ def _rwkv_menu_tooltip_for_status(status: str) -> str:
     if status == "stale_cache":
         return "RWKV checkpoint cache is stale; rebuild required."
     if status == "legacy":
-        return "RWKV checkpoint format is obsolete; rebuild required."
+        return "This RWKV checkpoint cannot be used; rebuild required."
     if status == "missing":
         return "RWKV checkpoint is not initialized."
     return "RWKV checkpoint is ready."
@@ -798,11 +815,12 @@ def run_checkpoint_integrity_action() -> None:
     def failure(exc: Exception) -> None:
         if isinstance(exc, InconsistentCheckpointError):
             refresh_menu_state()
+            cause = f" {exc.cause}" if exc.cause else ""  # what RWKV-SRS found (v3o goal D4)
             ask_web_confirmation(
                 parent=mw,
                 title="RWKV",
                 message=(
-                    "RWKV checkpoint history check failed. Rebuild it from the full "
+                    f"RWKV checkpoint history check failed.{cause} Rebuild it from the full "
                     "review history now? This can take a long time."
                 ),
                 confirm_label="Rebuild Checkpoint",
@@ -1021,17 +1039,12 @@ def _run_checkpoint_build_workflow(
     def size_op(_col, progress, review_load):
         progress.check_cancelled()
         progress.update(0, 1, "Calculating expected RWKV checkpoint size")
-        expected_storage = getattr(manager, "expected_checkpoint_storage", None)
-        storage_estimate = (
-            expected_storage(review_load.review_data.rows)
-            if callable(expected_storage)
-            else estimate_rust_checkpoint_storage(review_load.review_data.rows)
-        )
+        expected_bytes = manager.expected_checkpoint_bytes(review_load.review_data.rows)
         progress.check_cancelled()
         progress.update(1, 1, "Calculated expected RWKV checkpoint size")
         return _CheckpointBuildPlan(
             review_load=review_load,
-            storage_estimate=storage_estimate,
+            expected_checkpoint_bytes=expected_bytes,
         )
 
     def start_build(plan: _CheckpointBuildPlan) -> None:
@@ -1082,7 +1095,7 @@ def _run_checkpoint_build_workflow(
             workflow,
             processing_speed=_selected_checkpoint_build_speed(store, manager),
             rebuild=rebuild,
-            storage_estimate=plan.storage_estimate,
+            expected_checkpoint_bytes=plan.expected_checkpoint_bytes,
             on_show_rebuild_confirmation_changed=(
                 _write_show_checkpoint_rebuild_confirmation if rebuild else None
             ),
@@ -1097,7 +1110,7 @@ def _run_checkpoint_build_workflow(
         plan = (
             payload
             if isinstance(payload, _CheckpointBuildPlan)
-            else _CheckpointBuildPlan(review_load=payload, storage_estimate=None)
+            else _CheckpointBuildPlan(review_load=payload)
         )
         history_loaded(plan)
 
@@ -1190,15 +1203,14 @@ def _confirm_checkpoint_build_estimate(
     review_data,
     parent,
     *,
+    expected_checkpoint_bytes: int,
     processing_speed: CheckpointBuildSpeedEstimate | None = None,
     rebuild: bool = False,
-    storage_estimate: RustCheckpointStorageEstimate | None = None,
     on_show_rebuild_confirmation_changed: Callable[[bool], None] | None = None,
     on_result: Callable[[bool], None],
 ) -> None:
-    estimate = storage_estimate or estimate_rust_checkpoint_storage(review_data.rows)
     message = _checkpoint_build_estimate_html(
-        estimate,
+        expected_checkpoint_bytes,
         review_count=len(review_data.rows),
         processing_speed=processing_speed or _unmeasured_checkpoint_build_speed(),
     )
@@ -1226,12 +1238,12 @@ def _write_show_checkpoint_rebuild_confirmation(enabled: bool) -> None:
 
 
 def _checkpoint_build_estimate_html(
-    estimate,
+    expected_checkpoint_bytes: int,
     *,
     review_count: int,
     processing_speed: CheckpointBuildSpeedEstimate,
 ) -> str:
-    checkpoint_size = format_storage_bytes(estimate.estimated_checkpoint_bytes)
+    checkpoint_size = format_storage_bytes(expected_checkpoint_bytes)
     processing_time = _checkpoint_processing_time_text(
         review_count,
         processing_speed=processing_speed,

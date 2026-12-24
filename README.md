@@ -18,12 +18,19 @@ in the Open Spaced Repetition
 project, authored by [1DWalker](https://github.com/1DWalker). We gratefully
 acknowledge that work as the foundation of this project.
 
+v3o’s interleaved streams, which let each of RWKV’s memory streams build on what
+the others have found, come from [Expertium](https://github.com/Expertium)’s
+[`rwkv-anki-autoresearch`](https://github.com/Expertium/rwkv-anki-autoresearch)
+project, which [introduced this
+design](https://github.com/Expertium/rwkv-anki-autoresearch/commit/6b03026e495317750990f9cda9455c2f73b2bd39).
+Thank you to Expertium for this work.
+
 **AI-authorship disclaimer:** This entire RWKV4Anki project—including its Anki
 integration, user interface, checkpoint orchestration, tests, tooling,
 documentation, and subsequent development—was coded by AI under human
 direction: by OpenAI’s Codex through release v0.1.2, and by Anthropic’s Claude
-since then (v2o and release v0.1.3). RWKV-SRS carries the same disclosure for
-its adaptation, Rust implementation, Python bindings, tests, and tooling. This statement does not
+since then. RWKV-SRS carries the same disclosure for its adaptation, Rust
+implementation, Python bindings, tests, and tooling. This statement does not
 supersede the attribution above for the original RWKV source on which these
 projects were based.
 
@@ -52,7 +59,7 @@ separate parameter set for each user, the benchmark trained one shared model on
 5,000 users and evaluated it on different users, repeating the split for full
 coverage.
 
-The v1 model and state provide two useful kinds of prediction; v2o and v5o
+The v1 model and state provide two useful kinds of prediction; v2o and v3o
 support Immediate predictions only:
 
 - **RWKV Immediate (RWKV-P)** estimates recall immediately before a review.
@@ -90,42 +97,106 @@ the same margin for every individual collection.
 - **Local checkpoints:** preserve RWKV’s recurrent collection state so it does
   not need to be rebuilt whenever Anki starts.
 
-Supported model generations are v2o (Immediate), v1 (Immediate and curves) and
-v5o (Immediate, using v5o-a; deprecated). v1 is the original model described
-above; the “o” marks generations trained for this project. New profiles start
-on v2o, and an existing installation keeps the generation it was using. Choose
-a generation in **Settings → Advanced → RWKV State Settings → RWKV
+Supported model generations are v3o (Immediate), v2o (Immediate) and v1 (Immediate
+and curves). v1 is the original
+model described above; the “o” marks generations trained for this project. New
+installations start on v3o, and an existing installation keeps the generation it
+was using. Choose a generation in **Settings → Advanced → RWKV State Settings → RWKV
 Generation**; each generation keeps its own checkpoint. Forgetting-curve
 features and Behavior Lab are available with v1.
+
+v3o is more accurate than v2o and v1. For a fair comparison, a version of each was
+trained on 5,000 users, and all three were tested on the same reviews from 5,000
+others:
+
+| Generation | LogLoss | RMSE(bins) | AUC |
+| --- | --- | --- | --- |
+| **v3o** | **0.2745** | **0.0198** | **0.8385** |
+| v2o | 0.2762 | 0.0206 | 0.8356 |
+| v1 | 0.2789 | 0.0215 | 0.8314 |
+
+LogLoss and RMSE(bins) measure prediction error, so lower is better. For AUC,
+higher is better. v3o’s LogLoss was 0.6% lower than v2o’s and 1.6% lower than
+v1’s, and v3o was better than v2o for 86% of those users. All three predicted
+recall for the start of each review, and only cards that had not been deleted
+were counted. These are overall results and do not guarantee the same margin for
+every collection; **Compare Generations** in Advanced Settings tests the
+generations on your own reviews.
+
+**The v2o and v3o you get are better than the versions in that table.** A test
+needs users that the model has never learned from, so those versions were trained
+on only half of the 10,000 users in the dataset. Versions trained on 8,900 users
+were tested on 983 others:
+
+- Their LogLoss was lower than that of the 5,000-user versions: by 0.37% for v2o
+  and about 0.35% for v3o.
+- v3o’s LogLoss was 0.6% lower than v2o’s and 2.0% lower than v1’s, which has no
+  larger version.
+
+The tested v2o is `v2o-w1-9000e15`, which you get as v2o’s default model. The v3o
+you get has learned from almost all the remaining users as well, 9,900 in all, so
+it can’t be tested the same way.
 
 v2o reads Anki’s review log, card list and deck list directly and derives its
 own inputs from them. It predicts recall for the moment a review starts, which
 it works out as the time Anki recorded the answer minus the answer time; v1 was
-trained on the time of the answer. Compared with v1 on the last 1,000 users of
-the dataset, whom v2o was not trained on, with both predicting for the start of
-each review and counting only cards that had not been deleted, v2o’s LogLoss
-was 1.44% lower overall and v2o was the better model for 96.3% of those users.
-That result is
-an aggregate and does not guarantee the same margin for every collection;
-**Compare Generations** in Advanced Settings tests the generations on your own
-reviews.
+trained on the time of the answer.
 
-v2o cannot predict a card until that card has a learning review: a
-card imported together with its scheduling may have none, and v2o then leaves
-it out of Live Sessions until it is learned again.
+v2o and v3o cannot predict a card until that card has a learning review: a card
+imported together with its scheduling may have none, and is then left out of Live
+Sessions until it is learned again.
+
+v3o reads the same review log, card list and deck list as v2o and works wherever
+v2o works. It also keeps a memory for each creation block: a group of up to 25
+cards that were created in one sitting. Deleting a card, even one you never
+studied, or adding cards with earlier creation times (for example by updating a
+shared deck) can regroup cards you have already studied, and RWKV then asks
+whether to rebuild its checkpoint. **Continue Anyway** keeps the checkpoint:
+cards you have already studied keep their blocks until you rebuild, and
+predictions may be less accurate until then. Like v2o, v3o has no forgetting
+curves. **Compare Generations** tests it against the others on your own reviews.
+
+**v3o helps most with long histories.** With both designs trained on the same
+5,000 users and tested on 5,000 others, v3o was a better model than v2o for 98.6%
+of the 691 users with more than 100,000 reviews, against 74% of those with up to
+10,000.
+
+The main reason is its training. v2o was trained on stretches of 8,192 reviews
+and started each one with a blank memory. v3o was trained on each user’s reviews
+in order and kept its memory from start to finish. The longer your history, the
+more this change lowers LogLoss (prediction error):
+
+| Your reviews so far | up to 8k | 8k–33k | 33k–100k | 100k–200k | 200k–500k | over 500k |
+| --- | --- | --- | --- | --- | --- | --- |
+| **LogLoss lower by** | 0.03% | 0.12% | 0.21% | 0.30% | 0.39% | 0.65% |
+
+The gain is also largest for cards you have not seen in a long time: 1.02% for
+cards last reviewed over a year ago. Calibration shows the same pattern:
+RMSE(bins) was 7.2% lower overall and 18% lower for users with more than about
+410,000 reviews, not counting same-day reviews.
+
+The table and the paragraph below it are for this change alone, in the same test.
+All figures count only cards that had not been deleted. The last one in the table
+comes from only 65 users, so it is less certain.
+
+A checkpoint belongs to the generation and weights that built it: after you
+switch either, RWKV needs a checkpoint built for the new choice from your review
+history (**RWKV → Manage Checkpoint**).
 
 All three generations support optionally including deleted-card review history
 in state building; deleted cards are never offered for study.
 
-**v5o is deprecated.** It will be removed in a future release, and v2o is its
-replacement.
+**v5o was removed.** A profile that used it switches to the default generation,
+v3o, when it opens, and RWKV says so once; build v3o's checkpoint from
+**RWKV → Manage Checkpoint**. Each profile's v5o checkpoints are deleted when the
+profile opens, to free disk space.
 
 ### Model choices and precision
 
-- **Bundled models:** two v1 models, two v2o weight sets (`v2o-w1-9000e15`, the
-  default, and `v2o-w1-9000`) and v5o-a for the v5o generation.
-- **FP16 card/note storage is on for new configurations.** It halves those tensor
-  payloads, not total RAM or checkpoint size. Rounding can slightly change
+- **Bundled models:** one v3o weight set (`v3o-acd-sym-w1-9900`), two v2o weight
+  sets (`v2o-w1-9000e15`, v2o's default, and `v2o-w1-9000`) and two v1 models.
+- **FP16 card/note storage is on for new configurations.** It makes checkpoints
+  about half the size and uses less RAM. Rounding can slightly change
   predictions. Existing FP16 or FP32 choices are preserved. Switching storage
   precision requires a full history rebuild.
 - **GPU (Full FP16) is the default prediction mode on supported hardware.**
@@ -146,7 +217,7 @@ installing an update does not convert an existing checkpoint's precision. Keep
 normal Anki backups and allow the add-on to rebuild incompatible state.
 
 RWKV4Anki requires Anki Desktop 26.05 or newer on Windows, macOS, or Linux. The
-add-on manifest records 26.05 as the currently tested Anki release without
+add-on manifest records 26.09.4 as the currently tested Anki release without
 blocking later versions. RWKV4Anki does not run on AnkiMobile or AnkiDroid.
 Filtered decks generated on a desktop can be synced to another device, but they
 cannot update RWKV predictions between reviews there and are not recommended as
@@ -160,22 +231,6 @@ On some Windows computers, opening a dropdown or date-and-time picker in an
 RWKV4Anki window can make a blank white area repeatedly grow from the popup. If
 this occurs, open **RWKV → Settings → Advanced → Appearance** and enable
 **Windows Display Bug Patch**, then reopen the affected RWKV window.
-
-### A Live Session undo may need two attempts
-
-Live Session uses Anki’s filtered-deck machinery while continually updating its
-next cards. Rarely, Undo encounters one of those deck updates before it reaches
-the answer you intended to undo. If Undo appears to do nothing, leaves the
-current card visible, or shows a different card, use Undo once more.
-
-### A Live Session can show an imported, overdue card late
-
-This concerns only a collection into which you imported a deck together with
-its scheduling, and only cards that were already overdue when that collection
-was created. Until such a card is reviewed once in this collection, Anki places
-it after the next card of a Live Session, so it can appear later than RWKV
-intended, sometimes only at the end of the session. Every card is still shown,
-and every answer is recorded as usual.
 
 ## How to install
 
@@ -209,10 +264,10 @@ python scripts/package_addon.py --version dev
 
 The packager downloads only the exact RWKV-SRS wheel selected by
 `rwkv-srs.lock.json` and verifies the release’s hashes and provenance. It also
-downloads the five stable models declared by `rwkv-models.lock.json` (two v1
-models, two v2o weight sets and v5o-a), verifies their SHA-256 values, and
-includes them in their generation-specific `rwkv_srs/pretrained/v1/`,
-`rwkv_srs/pretrained/v2o/` or `rwkv_srs/pretrained/v5/` directories. Anki does
+downloads the five stable models declared by `rwkv-models.lock.json` (one v3o
+weight set, two v2o weight sets and two v1 models), verifies their SHA-256
+values, and includes them in their generation-specific `rwkv_srs/pretrained/v3o/`,
+`rwkv_srs/pretrained/v2o/` or `rwkv_srs/pretrained/v1/` directories. Anki does
 not download the runtime or models after installation.
 
 Official GitHub Releases build each architecture on a matching native runner.

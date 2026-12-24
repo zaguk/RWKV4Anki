@@ -9,10 +9,6 @@ from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any, TypeVar
 
-from .adaptive_retention import (
-    AdaptiveRetentionSettings,
-    active_desired_retention_with_adaptive,
-)
 from .constants import LIVE_REVIEW_RUST_UNDO_LIMIT
 from .filtered_deck_sort import (
     FilteredDeckOrder,
@@ -28,6 +24,7 @@ from .review_load_policy import (
     DEFAULT_MINIMUM_RETENTION_STEP,
     LIMIT_UNIT_CARDS,
     LIMIT_UNIT_REVIEWS,
+    active_desired_retention,
     is_same_day_elapsed,
     prediction_below_retention,
     validate_limit_unit,
@@ -82,16 +79,20 @@ class LiveReviewSettings:
     # Whether review_limit and minimum_review_limit count answers or distinct
     # answered cards. Same-day re-entry delays always count answers.
     limit_unit: str = LIMIT_UNIT_REVIEWS
+    # ∞ in the setup form: past a card maximum, the session goes on with the
+    # same-day reviews of cards answered in it until none is below its DR.
+    finish_same_day_repeats: bool = False
     minimum_retention_extra_quantum: float = DEFAULT_MINIMUM_RETENTION_STEP
     allow_same_day_repeats: bool = False
     same_day_reentry_delay_reviews: int = DEFAULT_SAME_DAY_REENTRY_DELAY_REVIEWS
     order_index: int = int(FilteredDeckOrder.RETRIEVABILITY_ASCENDING)
-    adaptive_retention: AdaptiveRetentionSettings | None = None
     random_card_percent: float = 0.0
 
     def __post_init__(self) -> None:
         validate_random_card_percent(self.random_card_percent)
         validate_limit_unit(self.limit_unit)
+        if self.finish_same_day_repeats and self.limit_unit != LIMIT_UNIT_CARDS:
+            raise ValueError("Going on past the maximum with same-day reviews needs a card limit.")
         _require_non_negative("hot_predict_limit", self.hot_predict_limit)
         _require_non_negative("hot_curve_margin", self.hot_curve_margin)
         _require_non_negative(
@@ -125,32 +126,23 @@ class LiveReviewCandidate:
     desired_retention: float
     predicted_retrievability: float
     same_day_desired_retention: float | None = None
-    rwkv_stability_days: float | None = None
-    fsrs_difficulty: float | None = None
-    adaptive_retention: AdaptiveRetentionSettings | None = None
     metadata: Mapping[str, Any] = field(default_factory=dict)
     sort_info: FilteredDeckSortInfo | None = None
 
     @property
     def active_desired_retention(self) -> float:
-        return active_desired_retention_with_adaptive(
+        return active_desired_retention(
             self.desired_retention,
             self.same_day_desired_retention,
             elapsed_days=self.metadata.get("elapsed_days", -1),
-            adaptive_settings=self.adaptive_retention,
-            rwkv_stability_days=self.rwkv_stability_days,
-            fsrs_difficulty=self.fsrs_difficulty,
         )
 
     @property
     def hot_desired_retention(self) -> float:
-        return active_desired_retention_with_adaptive(
+        return active_desired_retention(
             self.desired_retention,
             self.same_day_desired_retention,
             elapsed_days=0.0,
-            adaptive_settings=self.adaptive_retention,
-            rwkv_stability_days=self.rwkv_stability_days,
-            fsrs_difficulty=self.fsrs_difficulty,
         )
 
     @property
@@ -173,6 +165,36 @@ class LiveHotCard:
 @dataclass(frozen=True)
 class _LiveHotRelease:
     candidate: LiveReviewCandidate
+
+
+@dataclass(frozen=True)
+class _LiveSameDayUndoState:
+    """A card's same-day state from its earlier answer, before a repeat answer."""
+
+    hot: LiveHotCard | None
+    template: LiveReviewCandidate | None
+    desired_retention: float | None
+
+
+@dataclass(frozen=True)
+class _LiveCardSetAside:
+    """What the session knew about a card that it cannot offer for now."""
+
+    card_id: int
+    candidate: LiveReviewCandidate | None
+    hot: LiveHotCard | None
+
+
+@dataclass(frozen=True)
+class _LiveUndoPoint:
+    """The session before an answer, or before an operation that took a card out.
+
+    ``undo_step`` is the number Anki gave the operation in its undo list.
+    """
+
+    review_id: int | None
+    undo_step: int | None
+    set_aside_count: int
 
 
 class _LiveCandidateTable:
@@ -335,7 +357,7 @@ class LiveNativePredictionValue:
     randomly_selected: bool = False
 
 
-@dataclass(frozen=True)
+@dataclass
 class _LiveCandidateUniverseUndoSnapshot:
     candidates: tuple[LiveReviewCandidate, ...]
     transport_card_ids: tuple[int, ...]
@@ -348,6 +370,7 @@ class _LiveCandidateUniverseUndoSnapshot:
     minimum_retention_extra: float
     native_selection_card_ids: tuple[int, ...]
     native_refreshed_count: int
+    set_aside_count: int
 
 
 @dataclass
@@ -369,6 +392,10 @@ class LiveReviewEngine:
     _emitted_card_ids: set[int] = field(default_factory=set)
     _emitted_card_order: list[int] = field(default_factory=list)
     _unavailable_card_ids: set[int] = field(default_factory=set)
+    # Every card set aside, in order, and where each step of the user began. Undo
+    # takes both back from the end, as Anki does with its own steps.
+    _cards_set_aside: list[_LiveCardSetAside] = field(default_factory=list)
+    _undo_points: list[_LiveUndoPoint] = field(default_factory=list)
     _undoable_review_rows: deque[dict[str, Any]] = field(default_factory=deque)
     _undoable_candidates_by_review_id: dict[int, LiveReviewCandidate | None] = field(
         default_factory=dict
@@ -379,6 +406,9 @@ class LiveReviewEngine:
     )
     _hot_releases_by_review_id: dict[int, _LiveHotRelease] = field(default_factory=dict)
     _native_hot_includes_by_review_id: dict[int, set[int]] = field(default_factory=dict)
+    # Undo of a same-day repeat restores the card's state from its earlier
+    # answer, which still stands, so later undos can pair it with RWKV-SRS.
+    _previous_same_day_by_review_id: dict[int, _LiveSameDayUndoState] = field(default_factory=dict)
     _answered_desired_retention_by_card: dict[int, float] = field(default_factory=dict)
     # Answered same-day cards are removed from normal candidates while their
     # reviews remain undoable. Keep the original candidate so immediate
@@ -417,7 +447,7 @@ class LiveReviewEngine:
     ) -> LiveReviewEngine:
         engine = cls(settings=settings or LiveReviewSettings())
         engine.replace_candidate_universe(candidates)
-        if engine._review_limit_reached():
+        if engine._limit_ends_session():
             engine.close()
         return engine
 
@@ -480,6 +510,24 @@ class LiveReviewEngine:
             return self.cards_done
         return self.reviews_done
 
+    @property
+    def finishing_same_day_repeats(self) -> bool:
+        """Whether the session is past its card maximum and goes on (∞).
+
+        Only cards answered in this session come back, while one is below its
+        same-day DR. The state follows the counts, so undoing the answer that
+        reached the maximum returns the session to ordinary selection.
+        """
+
+        return bool(self.settings.finish_same_day_repeats) and self._review_limit_reached()
+
+    def selectable_card_ids(self, limit: int) -> tuple[int, ...]:
+        """The cards a buffer refill would take now, without emitting them."""
+
+        if not self.active or self._limit_ends_session():
+            return ()
+        return self._next_unemitted_card_ids(int(limit))
+
     def retention_summary(self) -> LiveRetentionSummary:
         return summarize_live_retention_records(
             self._retention_records_by_review_id.values(),
@@ -540,6 +588,8 @@ class LiveReviewEngine:
             "limit_unit": self.settings.limit_unit,
             "review_limit": self.settings.review_limit,
             "minimum_review_limit": self.settings.minimum_review_limit,
+            "finish_same_day_repeats": bool(self.settings.finish_same_day_repeats),
+            "finishing_same_day_repeats": self.finishing_same_day_repeats,
             "minimum_retention_extra": float(self.minimum_retention_extra),
             "undoable_review_count": int(self.undoable_review_count),
             "transient_applied_review_count": int(self.transient_applied_review_count),
@@ -868,7 +918,7 @@ class LiveReviewEngine:
         }
         self.session_generation += 1
         self.prediction_generation += 1
-        if self._review_limit_reached():
+        if self._limit_ends_session():
             self.close()
             return
 
@@ -1053,7 +1103,7 @@ class LiveReviewEngine:
     def next_buffer(self, size: int) -> LiveSelectionResult:
         if not self.active:
             return LiveSelectionResult(LiveSelectionStatus.INACTIVE)
-        if self._review_limit_reached():
+        if self._limit_ends_session():
             self.close()
             return LiveSelectionResult(LiveSelectionStatus.INACTIVE)
         if size <= 0:
@@ -1068,6 +1118,17 @@ class LiveReviewEngine:
         if not self.active:
             return
         normalized = int(card_id)
+        if normalized not in self._unavailable_card_ids:
+            candidate = self._candidates_by_card.get(normalized)
+            self._cards_set_aside.append(
+                _LiveCardSetAside(
+                    card_id=normalized,
+                    candidate=(
+                        None if candidate is None else self._candidate_table.materialize(candidate)
+                    ),
+                    hot=self._hot_registry.get(normalized),
+                )
+            )
         self._unavailable_card_ids.add(normalized)
         self._remove_card_from_queues(normalized)
         self._shown_candidates_by_card.pop(normalized, None)
@@ -1079,6 +1140,88 @@ class LiveReviewEngine:
             if candidate_id != normalized
         )
         self.session_generation += 1
+
+    def record_cards_taken_out(self, card_ids: Iterable[int], *, undo_step: int | None) -> None:
+        """An operation such as Bury took these cards out of the Live deck."""
+
+        self._remember_undo_point(undo_step=undo_step)
+        for card_id in card_ids:
+            self.mark_card_unavailable(card_id)
+
+    def record_operations_undone(self, first_step: int) -> tuple[int, ...]:
+        """Anki took back this step of its undo list and every later one.
+
+        Returns the cards that the session can offer again. Answers have no step here:
+        ``record_undo`` takes them back.
+        """
+
+        index = len(self._undo_points)
+        while index:
+            undo_step = self._undo_points[index - 1].undo_step
+            if undo_step is None or undo_step < first_step:
+                break
+            index -= 1
+        return self._go_back_to(index)
+
+    def take_over_buffer(self, card_ids: Iterable[int]) -> bool:
+        """Offer exactly the cards that Anki has in the Live deck, if all are known."""
+
+        in_deck = _dedupe(card_ids)
+        if not self.active or not all(
+            card_id in self._candidates_by_card or card_id in self._hot_candidate_templates_by_card
+            for card_id in in_deck
+        ):
+            return False
+        self._emitted_card_ids = set(in_deck)
+        self._emitted_card_order = list(in_deck)
+        self.session_generation += 1
+        return True
+
+    def _remember_undo_point(
+        self, *, review_id: int | None = None, undo_step: int | None = None
+    ) -> None:
+        self._undo_points.append(
+            _LiveUndoPoint(review_id, undo_step, set_aside_count=len(self._cards_set_aside))
+        )
+
+    def _go_back_to(self, index: int) -> tuple[int, ...]:
+        if index == len(self._undo_points):
+            return ()
+        point = self._undo_points[index]
+        del self._undo_points[index:]
+        returned: list[int] = []
+        while len(self._cards_set_aside) > point.set_aside_count:
+            aside = self._cards_set_aside.pop()
+            self._unavailable_card_ids.discard(aside.card_id)
+            hot_registries = [self._hot_registry]
+            for snapshot in self._candidate_universe_snapshots_by_review_id.values():
+                if len(self._cards_set_aside) < snapshot.set_aside_count:
+                    # The full recheck came after this card was set aside.
+                    snapshot.set_aside_count = len(self._cards_set_aside)
+                    snapshot.unavailable_card_ids.discard(aside.card_id)
+                    hot_registries.append(snapshot.hot_registry)
+            if aside.hot is not None:
+                for registry in hot_registries:
+                    registry.setdefault(aside.card_id, aside.hot)
+            if aside.candidate is not None:
+                self._add_candidate(aside.candidate)
+            returned.append(aside.card_id)
+        return tuple(returned)
+
+    def _add_candidate(self, candidate: LiveReviewCandidate) -> None:
+        card_id = int(candidate.card_id)
+        self._candidates_by_card[card_id] = candidate
+        slot = self._candidate_table.upsert(candidate)
+        # A widened native selection can be above the original DR. The
+        # table's default base-DR flag would reject that same card on Undo.
+        self._candidate_table.below_retention[slot] = self._candidate_is_within_active_retention(
+            candidate
+        )
+        if card_id not in self._candidate_transport_order_index:
+            self._candidate_transport_order_index = (
+                *self._candidate_transport_order_index,
+                card_id,
+            )
 
     def release_unshown_emitted_cards(self, card_ids: Iterable[int]) -> None:
         if not self.active:
@@ -1092,43 +1235,6 @@ class LiveReviewEngine:
         if not changed:
             return
         self.session_generation += 1
-
-    def restore_existing_buffer(self, card_ids: Iterable[int]) -> bool:
-        if not self.active:
-            return False
-        normalized_card_ids = _dedupe(card_ids)
-        if not normalized_card_ids:
-            return False
-        if any(
-            not self._card_is_available_for_selection(card_id) for card_id in normalized_card_ids
-        ):
-            return False
-
-        self._mark_emitted(normalized_card_ids)
-        self.session_generation += 1
-        return True
-
-    def sync_existing_buffer(self, card_ids: Iterable[int]) -> bool:
-        if not self.active:
-            return False
-        normalized_card_ids = _dedupe(card_ids)
-        if not normalized_card_ids:
-            return False
-        if any(
-            not self._card_is_available_for_selection(card_id) for card_id in normalized_card_ids
-        ):
-            return False
-
-        synced_emitted_card_ids = set(normalized_card_ids)
-        if (
-            synced_emitted_card_ids == self._emitted_card_ids
-            and list(normalized_card_ids) == self._emitted_card_order
-        ):
-            return True
-        self._emitted_card_ids = synced_emitted_card_ids
-        self._emitted_card_order = list(normalized_card_ids)
-        self.session_generation += 1
-        return True
 
     def record_answer(
         self,
@@ -1159,6 +1265,7 @@ class LiveReviewEngine:
 
         review_id = _review_id_from_row(review_row)
         if review_id is not None:
+            self._remember_undo_point(review_id=review_id)
             self._selection_flags_by_review_id[review_id] = {
                 card_id: self._selection_randomly_selected_by_card.get(card_id, False)
                 for card_id in self._emitted_card_ids
@@ -1178,6 +1285,7 @@ class LiveReviewEngine:
             normalized_card_id,
             None,
         )
+        previous_same_day = self._same_day_state_before_answer(normalized_card_id)
         if answered_candidate is not None:
             self._answered_desired_retention_by_card[normalized_card_id] = float(
                 answered_candidate.hot_desired_retention
@@ -1209,8 +1317,9 @@ class LiveReviewEngine:
             answered_candidate=answered_candidate,
             hot_next_check_at=hot_next_check_at,
             previous_minimum_retention_extra=previous_minimum_retention_extra,
+            previous_same_day=previous_same_day,
         )
-        if self._review_limit_reached():
+        if self._limit_ends_session():
             status = LiveAnswerStatus.STOPPED_LIMIT
         else:
             status = LiveAnswerStatus.RECORDED
@@ -1253,6 +1362,11 @@ class LiveReviewEngine:
                         undoable_review_count=self.undoable_review_count,
                         cards_done=self.cards_done,
                     )
+                # Newest first: the cards set aside since, then the answer itself.
+                for point_index in reversed(range(len(self._undo_points))):
+                    if self._undo_points[point_index].review_id == normalized:
+                        self._go_back_to(point_index)
+                        break
                 del undoable_rows[index]
                 self._undoable_review_rows = deque(undoable_rows)
                 # Candidate-index rebuilding depends on whether the minimum
@@ -1302,12 +1416,15 @@ class LiveReviewEngine:
         self._emitted_card_ids.clear()
         self._emitted_card_order.clear()
         self._unavailable_card_ids.clear()
+        self._cards_set_aside.clear()
+        self._undo_points.clear()
         self._undoable_review_rows.clear()
         self._undoable_candidates_by_review_id.clear()
         self._minimum_retention_extra_by_review_id.clear()
         self._candidate_universe_snapshots_by_review_id.clear()
         self._hot_releases_by_review_id.clear()
         self._native_hot_includes_by_review_id.clear()
+        self._previous_same_day_by_review_id.clear()
         self._answered_desired_retention_by_card.clear()
         self._hot_candidate_templates_by_card.clear()
         self._shown_candidates_by_card.clear()
@@ -1325,7 +1442,13 @@ class LiveReviewEngine:
     def _next_unemitted_card_ids(self, limit: int) -> tuple[int, ...]:
         if int(limit) <= 0:
             return ()
-        if self.settings.random_card_percent > 0 and self._native_selection_enabled:
+        if (
+            self.settings.random_card_percent > 0
+            and self._native_selection_enabled
+            # Past the maximum there are no random draws: only this session's
+            # cards come back, through the same-day priority below.
+            and not self.finishing_same_day_repeats
+        ):
             return self._take_indexed_card_ids(
                 self._native_selection_card_ids,
                 limit=int(limit),
@@ -1445,6 +1568,12 @@ class LiveReviewEngine:
         )
 
     def _card_is_available_for_selection(self, card_id: int) -> bool:
+        if self.finishing_same_day_repeats:
+            # Past the maximum (∞), only a card answered in this session, net
+            # of undone answers, may come back.
+            return int(card_id) in self._answer_counts_by_card and (
+                self._card_is_available_below_active_retention(card_id)
+            )
         if self._card_is_available_below_active_retention(card_id):
             return True
         if self.settings.random_card_percent <= 0 or card_id not in self._random_selection_grants:
@@ -1552,6 +1681,9 @@ class LiveReviewEngine:
             and self.limit_progress >= self.settings.review_limit
         )
 
+    def _limit_ends_session(self) -> bool:
+        return self._review_limit_reached() and not self.settings.finish_same_day_repeats
+
     def _minimum_fill_active(self) -> bool:
         target = self._minimum_review_target()
         return target > 0 and self.limit_progress < target
@@ -1610,6 +1742,7 @@ class LiveReviewEngine:
         answered_candidate: LiveReviewCandidate | None,
         hot_next_check_at: float | None,
         previous_minimum_retention_extra: float,
+        previous_same_day: _LiveSameDayUndoState | None = None,
     ) -> None:
         if review_row is None:
             return
@@ -1621,6 +1754,8 @@ class LiveReviewEngine:
             self._minimum_retention_extra_by_review_id[review_id] = float(
                 previous_minimum_retention_extra
             )
+            if previous_same_day is not None:
+                self._previous_same_day_by_review_id[review_id] = previous_same_day
             if self.settings.allow_same_day_repeats and answered_candidate is not None:
                 self._hot_releases_by_review_id[review_id] = _LiveHotRelease(
                     candidate=answered_candidate,
@@ -1673,6 +1808,7 @@ class LiveReviewEngine:
                 minimum_retention_extra=float(self.minimum_retention_extra),
                 native_selection_card_ids=tuple(self._native_selection_card_ids),
                 native_refreshed_count=int(self._native_refreshed_count),
+                set_aside_count=len(self._cards_set_aside),
             )
         )
 
@@ -1765,24 +1901,45 @@ class LiveReviewEngine:
                 self.minimum_retention_extra = float(previous_extra)
         self._remove_card_from_queues(card_id)
         if candidate is not None:
-            restored_card_id = int(candidate.card_id)
-            self._candidates_by_card[restored_card_id] = candidate
-            slot = self._candidate_table.upsert(candidate)
-            # A widened native selection can be above the original DR. The
-            # table's default base-DR flag would reject that same card on Undo.
-            self._candidate_table.below_retention[slot] = (
-                self._candidate_is_within_active_retention(candidate)
-            )
-            self._unavailable_card_ids.discard(restored_card_id)
-            if restored_card_id not in self._candidate_transport_order_index:
-                self._candidate_transport_order_index = (
-                    *self._candidate_transport_order_index,
-                    restored_card_id,
-                )
+            self._add_candidate(candidate)
+            self._unavailable_card_ids.discard(int(candidate.card_id))
+        previous_same_day = (
+            None
+            if review_id is None
+            else self._previous_same_day_by_review_id.pop(review_id, None)
+        )
+        if previous_same_day is not None:
+            self._restore_same_day_state(card_id, previous_same_day)
         self.transient_applied_review_count = max(
             0,
             self.transient_applied_review_count - 1,
         )
+
+    def _same_day_state_before_answer(self, card_id: int) -> _LiveSameDayUndoState | None:
+        if card_id not in self._answered_card_ids:
+            return None
+        return _LiveSameDayUndoState(
+            hot=self._hot_registry.get(card_id),
+            template=self._hot_candidate_templates_by_card.get(card_id),
+            desired_retention=self._answered_desired_retention_by_card.get(card_id),
+        )
+
+    def _restore_same_day_state(self, card_id: int, previous: _LiveSameDayUndoState) -> None:
+        """Undo of a same-day repeat: the card's earlier answer still stands.
+
+        The card is again a same-day card with that answer's release boundary
+        and native-include state, as RWKV-SRS's paired undo left it. Without
+        this, a further undo would leave the card excluded upstream for the
+        rest of the session.
+        """
+
+        self._answered_card_ids.add(card_id)
+        if previous.desired_retention is not None:
+            self._answered_desired_retention_by_card[card_id] = previous.desired_retention
+        if previous.template is not None:
+            self._hot_candidate_templates_by_card[card_id] = previous.template
+        if previous.hot is not None:
+            self._hot_registry[card_id] = previous.hot
 
     def _trim_undoable_review_rows(self) -> None:
         while len(self._undoable_review_rows) > LIVE_REVIEW_RUST_UNDO_LIMIT:
@@ -1794,6 +1951,7 @@ class LiveReviewEngine:
                 self._minimum_retention_extra_by_review_id.pop(review_id, None)
                 self._hot_releases_by_review_id.pop(review_id, None)
                 self._native_hot_includes_by_review_id.pop(review_id, None)
+                self._previous_same_day_by_review_id.pop(review_id, None)
                 self._candidate_universe_snapshots_by_review_id.pop(review_id, None)
 
 
@@ -1826,17 +1984,7 @@ def _candidate_static_values(
             configured_same_day = math.nan
         if math.isfinite(configured_same_day):
             same_day = configured_same_day
-    non_intraday = float(
-        active_desired_retention_with_adaptive(
-            desired,
-            candidate.same_day_desired_retention,
-            elapsed_days=1.0,
-            adaptive_settings=candidate.adaptive_retention,
-            rwkv_stability_days=candidate.rwkv_stability_days,
-            fsrs_difficulty=candidate.fsrs_difficulty,
-        )
-    )
-    return same_day, non_intraday
+    return same_day, desired
 
 
 def _normalize_candidate(candidate: LiveReviewCandidate) -> LiveReviewCandidate:
@@ -1852,13 +2000,6 @@ def _normalize_candidate(candidate: LiveReviewCandidate) -> LiveReviewCandidate:
             else float(candidate.same_day_desired_retention)
         ),
         predicted_retrievability=float(candidate.predicted_retrievability),
-        rwkv_stability_days=(
-            None if candidate.rwkv_stability_days is None else float(candidate.rwkv_stability_days)
-        ),
-        fsrs_difficulty=(
-            None if candidate.fsrs_difficulty is None else float(candidate.fsrs_difficulty)
-        ),
-        adaptive_retention=candidate.adaptive_retention,
         # The engine owns dynamic prediction metadata and may update it after a
         # successful coordinator generation. Never alias a caller-owned map.
         metadata=dict(candidate.metadata),

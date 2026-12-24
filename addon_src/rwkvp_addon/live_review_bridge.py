@@ -7,7 +7,11 @@ from enum import Enum
 from typing import Any
 
 from .anki_api import cid_search, is_filtered_deck
-from .constants import LIVE_REVIEW_RUST_UNDO_LIMIT
+from .curve_reschedule import (
+    QUEUE_TYPE_DAY_LEARN_RELEARN,
+    QUEUE_TYPE_LEARNING,
+    QUEUE_TYPE_REVIEW,
+)
 from .live_review_engine import (
     LiveAnswerResult,
     LiveAnswerStatus,
@@ -76,13 +80,6 @@ class LiveReviewBridgeSession:
     cards_done: int = 0
     transient_processed_review_count: int = 0
     refill_latencies_ms: list[float] = field(default_factory=list)
-    pre_answer_buffers_by_review_id: dict[int, tuple[int, ...]] = field(
-        default_factory=dict,
-    )
-    pre_answer_buffer_review_ids: list[int] = field(default_factory=list)
-    pre_answer_undo_targets_by_review_id: dict[int, int] = field(default_factory=dict)
-    pending_pre_answer_undo_target: int | None = None
-    current_pre_answer_undo_target: int | None = None
     runtime_session: Any | None = None
     _answered_card_ids_without_engine: set[int] = field(default_factory=set, repr=False)
 
@@ -95,6 +92,15 @@ class LiveReviewBridgeSession:
     def review_limit_reached(self) -> bool:
         return self.review_limit is not None and self.limit_progress >= self.review_limit
 
+    @property
+    def finishing_same_day_repeats(self) -> bool:
+        """Past a card maximum with ∞: only this session's cards come back."""
+
+        return self.engine is not None and self.engine.finishing_same_day_repeats
+
+    def limit_ends_session(self) -> bool:
+        return self.review_limit_reached() and not self.finishing_same_day_repeats
+
     def capture_shown_card(
         self,
         card: Any,
@@ -106,26 +112,15 @@ class LiveReviewBridgeSession:
         card_deck_id = _int_attr(card, "did")
         if card_deck_id != self.filtered_deck_id:
             self.current_card_id = None
-            self.current_pre_answer_undo_target = None
-            self.pending_pre_answer_undo_target = None
             return False
         shown_card_id = _card_id(card)
-        if (
-            self.current_card_id == shown_card_id
-            and self.pending_pre_answer_undo_target is None
-        ):
+        if self.current_card_id == shown_card_id:
             # The GUI can explicitly capture an already-loaded card while a
             # delayed question hook for the same display is still pending.
-            # Treat that second notification as idempotent so it cannot erase
-            # the anchor or replace the prediction observed on first display.
+            # Treat that second notification as idempotent so it cannot replace
+            # the prediction observed on first display.
             return True
         self.current_card_id = shown_card_id
-        # The refill that placed this card in the filtered deck owns the only
-        # trustworthy pre-answer undo anchor. ``undo_status().last_step`` is an
-        # allocated operation counter, not proof that an undo entry exists:
-        # a no-op collection operation can advance it before this hook runs.
-        self.current_pre_answer_undo_target = self.pending_pre_answer_undo_target
-        self.pending_pre_answer_undo_target = None
         if self.engine is not None:
             self.engine.snapshot_shown_candidate(
                 self.current_card_id,
@@ -157,9 +152,6 @@ class LiveReviewBridgeSession:
 
         self.current_card_id = None
         answered_card_id = _card_id(card)
-        pre_answer_undo_target = self.current_pre_answer_undo_target
-        self.current_pre_answer_undo_target = None
-        pre_answer_buffer = tuple(self.buffered_card_ids)
         self._forget_buffered_card(answered_card_id)
         answer = self._record_engine_answer(
             answered_card_id,
@@ -168,11 +160,6 @@ class LiveReviewBridgeSession:
         answer_status = answer.status
         if answer_status == LiveAnswerStatus.IGNORED:
             return self._result(LiveBridgeStatus.IGNORED)
-        self._remember_pre_answer_buffer(
-            answer.review_id,
-            pre_answer_buffer,
-            pre_answer_undo_target=pre_answer_undo_target,
-        )
         if review_row is not None:
             self._process_answer_review_row(
                 review_row,
@@ -181,9 +168,9 @@ class LiveReviewBridgeSession:
                 clock=clock,
             )
 
-        undo_target = _last_undo_step(col) if merge_undo else None
+        undo_target = latest_undo_step(col) if merge_undo else None
 
-        if answer_status == LiveAnswerStatus.STOPPED_LIMIT or self.review_limit_reached():
+        if answer_status == LiveAnswerStatus.STOPPED_LIMIT or self.limit_ends_session():
             self.active = False
             result = self.empty_live_filtered_deck(col)
             bridge_result = LiveBridgeResult(
@@ -224,47 +211,32 @@ class LiveReviewBridgeSession:
         col,
         *,
         undo_process: Callable[[], int],
+        undone_step: int = 0,
         rollback_review: Callable[[int], bool] | None = None,
-        stale_recheck: Callable[[set[int], int], bool] | None = None,
+        readd_candidates: Callable[[tuple[int, ...]], Any] | None = None,
     ) -> LiveBridgeResult:
+        """Follow Anki's Undo of an answer, or of an operation such as Bury.
+
+        Anki has put back every card and the Live deck as they were, so the session
+        takes the deck over and writes nothing. ``undone_step`` is the number that the
+        step had in Anki's undo list. A held key can undo several steps before the
+        session hears of the first one.
+        """
+
         if not self.active or self.engine is None:
             return self._result(LiveBridgeStatus.IGNORED)
 
-        undoable_review_ids = tuple(self.engine.undoable_review_ids)
-        undone_review_id = _first_missing_review_id(
-            col,
-            reversed(undoable_review_ids),
-        )
-        if undone_review_id is not None:
+        undone_review_id = undone_card_id = None
+        for review_id in _missing_review_ids(col, reversed(self.engine.undoable_review_ids)):
+            undone_review_id = review_id
             undone_card_id = _card_id_for_undoable_review_id(
-                self.engine.undoable_review_rows,
-                undone_review_id,
+                self.engine.undoable_review_rows, review_id
             )
-            if not undoable_review_ids or int(undone_review_id) != int(undoable_review_ids[-1]):
-                self.engine.record_undo(undone_review_id)
-                self.active = False
-                result = self.empty_live_filtered_deck(col)
-                return LiveBridgeResult(
-                    status=LiveBridgeStatus.PAUSED_FOR_UNDO,
-                    deck_id=result.deck_id,
-                    elapsed_ms=result.elapsed_ms,
-                    reviews_done=self.reviews_done,
-                    cards_done=self.cards_done,
-                    transient_processed_review_count=(self.transient_processed_review_count),
-                    undone_review_id=undone_review_id,
-                    undone_card_id=undone_card_id,
-                )
-            repair_undo_target = _positive_int_or_none(
-                self.pre_answer_undo_targets_by_review_id.get(int(undone_review_id)),
-            )
-            if repair_undo_target is None:
-                raise LiveReviewDeckUndoError(
-                    "RWKV cannot safely repair its temporary filtered deck after Undo "
-                    "because the verified pre-answer undo entry is unavailable."
-                )
-            undo_process()
-            undo = self.engine.record_undo(undone_review_id)
-            if undo.status == LiveUndoStatus.PAUSED_STALE:
+            stale = review_id != int(self.engine.undoable_review_ids[-1])
+            if not stale:
+                undo_process()
+            undo = self.engine.record_undo(review_id)
+            if stale or undo.status == LiveUndoStatus.PAUSED_STALE:
                 self.active = False
                 result = self.empty_live_filtered_deck(col)
                 return LiveBridgeResult(
@@ -280,7 +252,7 @@ class LiveReviewBridgeSession:
             if (
                 undo.status == LiveUndoStatus.HANDLED_UNDOABLE
                 and rollback_review is not None
-                and not rollback_review(int(undone_review_id))
+                and not rollback_review(review_id)
             ):
                 raise RuntimeError(
                     "RWKV could not remove the undone review from its live prediction history."
@@ -288,48 +260,101 @@ class LiveReviewBridgeSession:
             self.reviews_done = int(undo.reviews_done)
             self.cards_done = int(undo.cards_done)
             self.current_card_id = None
-            self.current_pre_answer_undo_target = None
-            self.pending_pre_answer_undo_target = None
-            restored = self._restore_pre_answer_buffer_after_undo(
-                col,
-                review_id=undone_review_id,
-                required_card_id=undone_card_id,
-            )
-            if restored is not None:
-                return replace(
-                    restored,
-                    undone_review_id=undone_review_id,
-                    undone_card_id=undone_card_id,
-                )
-            synced = self._sync_existing_buffer_after_undo(
-                col,
-                required_card_id=undone_card_id,
-                merge_undo_target=repair_undo_target,
-            )
-            if synced is not None:
-                return replace(
-                    synced,
-                    undone_review_id=undone_review_id,
-                    undone_card_id=undone_card_id,
-                )
-
-            self.buffered_card_ids = []
-            result = self.refill_buffer(
-                col,
-                stale_recheck=stale_recheck,
-                merge_undo_target=repair_undo_target,
-                merge_undo=repair_undo_target is not None,
-            )
-            return replace(
-                result,
-                undone_review_id=undone_review_id,
-                undone_card_id=undone_card_id,
-            )
+        latest_step = latest_undo_step(col)
+        # Every step after the latest one that is left. If none is left, an operation can
+        # still stand: Anki keeps 30 steps, and drops them all after some changes.
+        returned = self.engine.record_operations_undone(
+            undone_step if latest_step is None else latest_step + 1
+        )
 
         if not self._tracked_deck_is_usable(col):
             self.active = False
             return self._result(LiveBridgeStatus.TRACKED_DECK_UNAVAILABLE)
-        return self._result(LiveBridgeStatus.IGNORED)
+        if (
+            undone_review_id is None
+            and not returned
+            and set(_live_deck_card_ids(col, self.filtered_deck_id)) == set(self.buffered_card_ids)
+        ):
+            return self._result(LiveBridgeStatus.IGNORED)
+        taken_over = self._take_over_deck(col, returned=returned, readd_candidates=readd_candidates)
+        if undone_review_id is None:
+            return taken_over
+        if taken_over.status == LiveBridgeStatus.IGNORED:
+            in_deck = _live_deck_card_ids(col, self.filtered_deck_id)
+            raise LiveReviewDeckUndoError(
+                f"After Undo the Live deck holds the cards {list(in_deck)}."
+            )
+        # Redo would bring the answer back without RWKV. An operation that changes
+        # nothing makes Anki forget what could be redone.
+        col.update_cards([])
+        return replace(taken_over, undone_review_id=undone_review_id, undone_card_id=undone_card_id)
+
+    def follow_deck_change(
+        self,
+        col,
+        *,
+        refresh_predictions_before_refill: Callable[[], Any] | None = None,
+        stale_recheck: Callable[[set[int], int], bool] | None = None,
+    ) -> LiveBridgeResult:
+        """Fill up the Live deck after an operation such as Bury took a card out.
+
+        The waiting card moves up, and the free place goes to RWKV's next choice. That
+        joins the operation's own undo step, so one Undo takes back both. After Redo
+        the deck is already filled up, and the session takes it over.
+        """
+
+        if not self.active or self.engine is None or self.filtered_deck_id is None:
+            return self._result(LiveBridgeStatus.IGNORED)
+        in_deck = _live_deck_card_ids(col, self.filtered_deck_id)
+        if set(in_deck) == set(self.buffered_card_ids) or not is_filtered_deck(
+            col, self.filtered_deck_id
+        ):
+            return self._result(LiveBridgeStatus.IGNORED)
+        undo_step = latest_undo_step(col)
+        self.engine.record_cards_taken_out(
+            (card_id for card_id in self.buffered_card_ids if card_id not in in_deck),
+            undo_step=undo_step,
+        )
+        if col.undo_status().redo or not set(in_deck) <= set(self.buffered_card_ids):
+            return self._take_over_deck(col)
+
+        self.buffered_card_ids = [cid for cid in self.buffered_card_ids if cid in in_deck]
+        if self.current_card_id not in in_deck:
+            self.current_card_id = None
+        if undo_step is None:
+            return self._result(LiveBridgeStatus.IGNORED)
+        if refresh_predictions_before_refill is not None:
+            refresh_predictions_before_refill()
+        return self.refill_buffer(
+            col,
+            merge_undo_target=undo_step,
+            merge_undo=True,
+            stale_recheck=stale_recheck,
+        )
+
+    def _take_over_deck(
+        self,
+        col,
+        *,
+        returned: tuple[int, ...] = (),
+        readd_candidates: Callable[[tuple[int, ...]], Any] | None = None,
+    ) -> LiveBridgeResult:
+        """Offer what Anki's Undo or Redo has put into the Live deck."""
+
+        in_deck = _live_deck_card_ids(col, self.filtered_deck_id)
+        if (
+            not in_deck
+            or len(in_deck) > LIVE_FILTERED_DECK_BUFFER_SIZE
+            or not self.engine.take_over_buffer(in_deck)
+        ):
+            # Not a deck this session built, such as one with a changed search.
+            return self._result(LiveBridgeStatus.IGNORED)
+        self.buffered_card_ids = list(in_deck)
+        if self.current_card_id not in in_deck:
+            self.current_card_id = None
+        if returned and readd_candidates is not None:
+            readd_candidates(returned)
+        return self._refilled_result([], 0.0)
 
     def refill_buffer(
         self,
@@ -364,13 +389,25 @@ class LiveReviewBridgeSession:
             if self.engine is not None
             else 0
         )
+        # Past a card maximum (∞) the caller's check predicts every same-day
+        # repeat of this session's cards, whatever the quiet attempt setting,
+        # and EMPTY ends the session: there is no full recheck after it. Check
+        # again only after a found card was refused by Anki; each check goes on
+        # from the cards already checked. Every found card costs a rebuild, so
+        # one check more than the rebuild limit is always enough.
+        finishing = self.finishing_same_day_repeats
+        stale_recheck_call_limit = (
+            LIVE_FILTERED_DECK_MAX_REFILL_BUILDS + 1
+            if finishing
+            else quiet_refresh_attempt_limit
+        )
 
         while True:
             proposed_card_ids = self._proposed_buffer_card_ids()
             if (
                 not proposed_card_ids
                 and stale_recheck is not None
-                and stale_recheck_calls < quiet_refresh_attempt_limit
+                and stale_recheck_calls < stale_recheck_call_limit
             ):
                 stale_recheck_calls += 1
                 needed_count = LIVE_FILTERED_DECK_BUFFER_SIZE
@@ -380,14 +417,12 @@ class LiveReviewBridgeSession:
                 # scan through ``stale_recheck_checked_card_ids``. Keep trying
                 # until the user-selected attempt budget is exhausted; only then
                 # return EMPTY and let the GUI open its visible full recheck.
-                if stale_recheck_calls < quiet_refresh_attempt_limit:
+                if not finishing and stale_recheck_calls < stale_recheck_call_limit:
                     continue
             if not proposed_card_ids:
                 break
             if proposed_card_ids == self.buffered_card_ids and not force_rebuild:
                 self.refill_latencies_ms.append(elapsed_ms)
-                # No deck operation ran, so keep the last verified anchor. A
-                # fresh last_step sample could name a counter with no undo entry.
                 return self._refilled_result(skipped, elapsed_ms)
 
             started = time.perf_counter()
@@ -406,8 +441,9 @@ class LiveReviewBridgeSession:
                 )
                 or merged_undo
             )
-            elapsed_ms += (time.perf_counter() - started) * 1000
             self.filtered_deck_id = int(result.id)
+            _keep_first_card_first(col, self.filtered_deck_id, proposed_card_ids)
+            elapsed_ms += (time.perf_counter() - started) * 1000
 
             pulled_card_ids: list[int] = []
             rejected_card_ids: list[int] = []
@@ -430,10 +466,6 @@ class LiveReviewBridgeSession:
                 or not rejected_card_ids
             ):
                 self.refill_latencies_ms.append(elapsed_ms)
-                self._remember_pending_pre_answer_undo_target(
-                    col,
-                    merged_undo_target=(merge_undo_target if merged_undo else None),
-                )
                 return self._refilled_result(
                     skipped,
                     elapsed_ms,
@@ -442,10 +474,6 @@ class LiveReviewBridgeSession:
             if rebuild_count >= LIVE_FILTERED_DECK_MAX_REFILL_BUILDS:
                 self.refill_latencies_ms.append(elapsed_ms)
                 if self.buffered_card_ids:
-                    self._remember_pending_pre_answer_undo_target(
-                        col,
-                        merged_undo_target=(merge_undo_target if merged_undo else None),
-                    )
                     return self._refilled_result(
                         skipped,
                         elapsed_ms,
@@ -485,8 +513,6 @@ class LiveReviewBridgeSession:
         elapsed_ms = (time.perf_counter() - started) * 1000
         self.buffered_card_ids = []
         self.current_card_id = None
-        self.current_pre_answer_undo_target = None
-        self.pending_pre_answer_undo_target = None
         return LiveBridgeResult(
             status=LiveBridgeStatus.EMPTY,
             deck_id=self.filtered_deck_id,
@@ -512,23 +538,29 @@ class LiveReviewBridgeSession:
         self.buffered_card_ids = []
         if not candidate_universe_prepared:
             self.engine.replace_candidate_universe(candidates)
-        return self.refill_buffer(
+        if merge_undo and (
+            merge_undo_target is None or not _join_later_steps(col, merge_undo_target)
+        ):
+            # Another add-on has emptied Anki's undo list since the cards ran out.
+            merge_undo_target = latest_undo_step(col)
+        result = self.refill_buffer(
             col,
             force_rebuild=True,
             merge_undo_target=merge_undo_target,
+            merge_undo=merge_undo,
+        )
+        return _with_merged_undo_if_possible(
+            col,
+            result,
+            target=merge_undo_target,
             merge_undo=merge_undo,
         )
 
     def close(self) -> None:
         self.active = False
         self.current_card_id = None
-        self.current_pre_answer_undo_target = None
-        self.pending_pre_answer_undo_target = None
         self.buffered_card_ids = []
         self.pending_card_ids = []
-        self.pre_answer_buffers_by_review_id.clear()
-        self.pre_answer_buffer_review_ids.clear()
-        self.pre_answer_undo_targets_by_review_id.clear()
         runtime_session = self.runtime_session
         self.runtime_session = None
         try:
@@ -553,6 +585,7 @@ class LiveReviewBridgeSession:
             "deck_name": self.deck_name,
             "review_limit": self.review_limit,
             "limit_unit": self.limit_unit,
+            "finishing_same_day_repeats": self.finishing_same_day_repeats,
             "reviews_done": int(self.reviews_done),
             "cards_done": int(self.cards_done),
             "transient_processed_review_count": int(self.transient_processed_review_count),
@@ -560,14 +593,6 @@ class LiveReviewBridgeSession:
             "buffered_card_ids": [int(card_id) for card_id in self.buffered_card_ids],
             "pending_card_count": len(self.pending_card_ids),
             "pending_card_head": _int_head(self.pending_card_ids),
-            "pre_answer_buffer_snapshot_count": len(
-                self.pre_answer_buffers_by_review_id,
-            ),
-            "pre_answer_undo_target_count": len(
-                self.pre_answer_undo_targets_by_review_id,
-            ),
-            "pending_pre_answer_undo_target": self.pending_pre_answer_undo_target,
-            "current_pre_answer_undo_target": self.current_pre_answer_undo_target,
             "filtered_deck_card_ids": [int(card_id) for card_id in filtered_deck_card_ids],
             "last_refill_latency_ms": (
                 self.refill_latencies_ms[-1] if self.refill_latencies_ms else None
@@ -647,305 +672,10 @@ class LiveReviewBridgeSession:
                 retained.append(card_id)
             elif self.engine is not None:
                 # A card can disappear from the live filtered deck without being
-                # answered, most commonly via bury/suspend. We conservatively
-                # mark it unavailable instead of trying to repair that operation
-                # inside suspend/bury hooks. A future improvement could add a
-                # targeted post-operation refill/undo repair path, but repeated
-                # bury/suspend remains a known edge case for now.
+                # answered, most commonly via bury/suspend. Anki reports that
+                # before the next question, and follow_deck_change() sees to it.
                 self.engine.mark_card_unavailable(card_id)
         self.buffered_card_ids = retained
-
-    def _remember_pre_answer_buffer(
-        self,
-        review_id: int | None,
-        buffer_snapshot: tuple[int, ...],
-        *,
-        pre_answer_undo_target: int | None,
-    ) -> None:
-        if review_id is None:
-            return
-        snapshot = tuple(
-            _dedupe_card_ids(list(buffer_snapshot))[:LIVE_FILTERED_DECK_BUFFER_SIZE],
-        )
-        if not snapshot:
-            return
-        normalized = int(review_id)
-        if normalized not in self.pre_answer_buffers_by_review_id:
-            self.pre_answer_buffer_review_ids.append(normalized)
-        self.pre_answer_buffers_by_review_id[normalized] = snapshot
-        normalized_target = _positive_int_or_none(pre_answer_undo_target)
-        if normalized_target is not None:
-            self.pre_answer_undo_targets_by_review_id[normalized] = normalized_target
-        while len(self.pre_answer_buffer_review_ids) > LIVE_REVIEW_RUST_UNDO_LIMIT:
-            stale_review_id = self.pre_answer_buffer_review_ids.pop(0)
-            self.pre_answer_buffers_by_review_id.pop(stale_review_id, None)
-            self.pre_answer_undo_targets_by_review_id.pop(stale_review_id, None)
-
-    def _pop_pre_answer_buffer(
-        self,
-        review_id: int,
-    ) -> tuple[tuple[int, ...], int | None] | None:
-        normalized = int(review_id)
-        snapshot = self.pre_answer_buffers_by_review_id.pop(normalized, None)
-        undo_target = self.pre_answer_undo_targets_by_review_id.pop(normalized, None)
-        self.pre_answer_buffer_review_ids = [
-            stored_id for stored_id in self.pre_answer_buffer_review_ids if stored_id != normalized
-        ]
-        if snapshot is None:
-            return None
-        return snapshot, undo_target
-
-    def _restore_pre_answer_buffer_after_undo(
-        self,
-        col,
-        *,
-        review_id: int,
-        required_card_id: int | None,
-    ) -> LiveBridgeResult | None:
-        pre_answer = self._pop_pre_answer_buffer(review_id)
-        if pre_answer is None or self.filtered_deck_id is None:
-            return None
-        snapshot, saved_undo_target = pre_answer
-        effective_merge_target = _positive_int_or_none(saved_undo_target)
-        if effective_merge_target is None:
-            raise LiveReviewDeckUndoError(
-                "RWKV cannot safely repair its temporary filtered deck after Undo "
-                "because the verified pre-answer undo entry is unavailable."
-            )
-        restored = self._refill_after_undo_with_required_first(
-            col,
-            required_card_id=required_card_id,
-            merge_undo_target=effective_merge_target,
-        )
-        if restored is not None:
-            return restored
-
-        ordered = list(snapshot)
-        if required_card_id is not None:
-            ordered = _dedupe_card_ids([int(required_card_id), *ordered])
-        ordered = ordered[:LIVE_FILTERED_DECK_BUFFER_SIZE]
-        if not ordered:
-            return None
-
-        rebuilt = self._rebuild_undo_deck_with_cards(
-            col,
-            ordered,
-            merge_undo_target=effective_merge_target,
-        )
-        if rebuilt is None:
-            return None
-        pulled, elapsed_ms, merged_undo = rebuilt
-        if required_card_id is not None and int(required_card_id) not in pulled:
-            return None
-        return self._accept_undo_buffer(
-            col,
-            pulled,
-            required_card_id=required_card_id,
-            elapsed_ms=elapsed_ms,
-            merged_undo=merged_undo,
-            merge_undo_target=effective_merge_target,
-        )
-
-    def _sync_existing_buffer_after_undo(
-        self,
-        col,
-        *,
-        required_card_id: int | None,
-        merge_undo_target: int | None = None,
-    ) -> LiveBridgeResult | None:
-        if self.filtered_deck_id is None:
-            return None
-        existing = _card_ids_in_deck(
-            col,
-            self.filtered_deck_id,
-            limit=LIVE_FILTERED_DECK_BUFFER_SIZE,
-        )
-        if not existing:
-            return None
-        ordered = list(existing)
-        if required_card_id is not None and int(required_card_id) not in existing:
-            return None
-        if required_card_id is not None:
-            # After Anki undoes an answer, the restored filtered deck can contain
-            # the undone card without making it the next card. Force the undone
-            # card to the front so Undo returns the user to the card they just
-            # reverted instead of advancing to another buffered card.
-            ordered = _dedupe_card_ids([int(required_card_id), *ordered])
-            restored = self._refill_after_undo_with_required_first(
-                col,
-                required_card_id=required_card_id,
-                merge_undo_target=merge_undo_target,
-            )
-            if restored is not None:
-                return restored
-
-        rebuilt = self._rebuild_undo_deck_with_cards(
-            col,
-            ordered,
-            merge_undo_target=merge_undo_target,
-        )
-        if rebuilt is None:
-            return None
-        pulled, elapsed_ms, merged_undo = rebuilt
-        if required_card_id is not None and int(required_card_id) not in pulled:
-            return None
-        return self._accept_undo_buffer(
-            col,
-            pulled,
-            required_card_id=required_card_id,
-            elapsed_ms=elapsed_ms,
-            merged_undo=merged_undo,
-            merge_undo_target=merge_undo_target,
-        )
-
-    def _accept_undo_buffer(
-        self,
-        col,
-        pulled: list[int],
-        *,
-        required_card_id: int | None,
-        elapsed_ms: float,
-        merged_undo: bool,
-        merge_undo_target: int | None,
-    ) -> LiveBridgeResult | None:
-        restored = pulled[:LIVE_FILTERED_DECK_BUFFER_SIZE]
-        if self.engine is not None and not self.engine.sync_existing_buffer(restored):
-            required = None if required_card_id is None else int(required_card_id)
-            if required is None or required not in restored:
-                return None
-            if not self.engine.sync_existing_buffer([required]):
-                return None
-            # The old second buffered card may no longer be below DR after the
-            # answer-time refresh. Undo only needs the undone card first; refill
-            # the second slot from current valid candidates instead of requiring
-            # the exact pre-answer second card to survive.
-            restored = [required]
-
-        self.buffered_card_ids = restored
-        if len(self.buffered_card_ids) < LIVE_FILTERED_DECK_BUFFER_SIZE:
-            refill = self.refill_buffer(
-                col,
-                force_rebuild=True,
-                merge_undo_target=merge_undo_target,
-                merge_undo=merge_undo_target is not None,
-            )
-            return replace(
-                refill,
-                elapsed_ms=elapsed_ms + refill.elapsed_ms,
-                merged_undo=merged_undo or refill.merged_undo,
-            )
-
-        self.refill_latencies_ms.append(elapsed_ms)
-        self._remember_pending_pre_answer_undo_target(
-            col,
-            merged_undo_target=(merge_undo_target if merged_undo else None),
-        )
-        return self._refilled_result([], elapsed_ms, merged_undo=merged_undo)
-
-    def _rebuild_undo_deck_with_cards(
-        self,
-        col,
-        ordered_card_ids: list[int],
-        *,
-        merge_undo_target: int | None,
-    ) -> tuple[list[int], float, bool] | None:
-        if self.filtered_deck_id is None:
-            return None
-        started = time.perf_counter()
-        result = update_live_filtered_deck_with_cards(
-            col,
-            deck_id=self.filtered_deck_id,
-            name=self.deck_name,
-            card_ids=ordered_card_ids,
-        )
-        elapsed_ms = (time.perf_counter() - started) * 1000
-        self.filtered_deck_id = int(result.id)
-        merged_undo = _merge_undo_entries_if_requested(
-            col,
-            target=merge_undo_target,
-            merge_undo=merge_undo_target is not None,
-        )
-        pulled = [
-            card_id
-            for card_id in ordered_card_ids
-            if _card_is_in_deck(col, card_id, self.filtered_deck_id)
-        ]
-        return pulled, elapsed_ms, merged_undo
-
-    def _refill_after_undo_with_required_first(
-        self,
-        col,
-        *,
-        required_card_id: int | None,
-        merge_undo_target: int | None,
-    ) -> LiveBridgeResult | None:
-        if required_card_id is None or self.engine is None:
-            return None
-        required = int(required_card_id)
-        original_buffered_card_ids = list(self.buffered_card_ids)
-        original_emitted_card_ids = set(self.engine.ready_queue)
-        attempted_emitted_card_ids: set[int] = set()
-        accepted = False
-        try:
-            if not self.engine.restore_existing_buffer([required]):
-                return None
-            attempted_emitted_card_ids.add(required)
-
-            proposed = _dedupe_card_ids([required, *self.buffered_card_ids])
-            while len(proposed) < LIVE_FILTERED_DECK_BUFFER_SIZE:
-                result = self.engine.next_buffer(LIVE_FILTERED_DECK_BUFFER_SIZE - len(proposed))
-                if result.status == LiveSelectionStatus.INACTIVE:
-                    self.active = False
-                    break
-                if result.status != LiveSelectionStatus.READY:
-                    break
-                attempted_emitted_card_ids.update(int(card_id) for card_id in result.card_ids)
-                previous_len = len(proposed)
-                proposed = _dedupe_card_ids([*proposed, *result.card_ids])
-                if len(proposed) == previous_len:
-                    break
-            proposed = proposed[:LIVE_FILTERED_DECK_BUFFER_SIZE]
-
-            rebuilt = self._rebuild_undo_deck_with_cards(
-                col,
-                proposed,
-                merge_undo_target=merge_undo_target,
-            )
-            if rebuilt is None:
-                return None
-            pulled, elapsed_ms, merged_undo = rebuilt
-            if required not in pulled:
-                return None
-
-            self.buffered_card_ids = pulled[:LIVE_FILTERED_DECK_BUFFER_SIZE]
-            if not self.engine.sync_existing_buffer(self.buffered_card_ids):
-                return None
-            accepted = True
-        finally:
-            if not accepted:
-                self.buffered_card_ids = original_buffered_card_ids
-                self.engine.release_unshown_emitted_cards(
-                    attempted_emitted_card_ids - original_emitted_card_ids
-                )
-        self.refill_latencies_ms.append(elapsed_ms)
-        self._remember_pending_pre_answer_undo_target(
-            col,
-            merged_undo_target=(merge_undo_target if merged_undo else None),
-        )
-        return self._refilled_result([], elapsed_ms, merged_undo=merged_undo)
-
-    def _remember_pending_pre_answer_undo_target(
-        self,
-        col,
-        *,
-        merged_undo_target: int | None = None,
-    ) -> None:
-        # merge_undo_entries() resets Anki's counter to the verified target. Use
-        # the target itself so an intervening no-op counter can never replace it.
-        target = _positive_int_or_none(merged_undo_target)
-        self.pending_pre_answer_undo_target = (
-            target if target is not None else _last_undo_step(col)
-        )
 
     def _record_engine_answer(
         self,
@@ -1111,6 +841,89 @@ def update_live_filtered_deck_with_cards(
     return col.sched.add_or_update_filtered_deck(deck)
 
 
+def _keep_first_card_first(col, deck_id: int, card_ids: list[int]) -> None:
+    """Make Anki show the Live deck's first card before the one behind it.
+
+    Only the second card is ever moved, and only within the Live deck: Anki puts
+    it back in its own queue, with its own due number, when it leaves the deck.
+
+    Call this after the deck update has joined its undo step. The move joins the
+    same step, and Anki's full undo queue then loses no older step to it.
+    """
+    if len(card_ids) < 2:
+        return
+    first = _card_in_deck(col, card_ids[0], deck_id)
+    second = _card_in_deck(col, card_ids[1], deck_id)
+    if first is None or second is None:
+        return
+    queue, due = _place_behind(first, second, today=int(col.sched.today))
+    if (queue, due) == (second.queue, second.due):
+        return
+    if queue != second.queue and first.queue == queue and _changes_burying(col, first, second):
+        return
+    undo_step = int(col.undo_status().last_step)
+    second.queue, second.due = queue, due
+    col.update_cards([second])
+    _merge_undo_entries(col, undo_step)
+
+
+def _place_behind(first: Any, second: Any, *, today: int) -> tuple[int, int]:
+    """The queue and due number that put the second card behind the first.
+
+    Anki shows a filtered deck queue by queue: steps of minutes or hours, then
+    reviews, then steps of a day or more. Within a queue it goes by due number,
+    which holds the card's position in the deck. ``odue`` keeps the real one.
+
+    A second card in an earlier queue would be shown first whatever its number,
+    so it waits with the steps of a day or more. Anki itself leaves a card there
+    that is buried and unburied during a shorter step. The reviews would not do:
+    answering a review buries its siblings among them.
+
+    A card that was due by the day the collection was created (imported with its
+    scheduling) gets no position and sorts after every card that has one. The
+    second card then takes the next number, unless Anki would not show a card
+    with that number today, or ``odue`` is 0 and so does not hold the real one.
+    """
+    shown_in_order = (QUEUE_TYPE_LEARNING, QUEUE_TYPE_REVIEW, QUEUE_TYPE_DAY_LEARN_RELEARN)
+    current_place = (int(second.queue), int(second.due))
+    queue, due = current_place
+    if first.queue not in shown_in_order[1:] or queue not in shown_in_order:
+        return current_place
+    if shown_in_order.index(queue) < shown_in_order.index(first.queue):
+        queue = QUEUE_TYPE_DAY_LEARN_RELEARN
+    if queue == first.queue and due <= first.due:
+        due = int(first.due) + 1
+        if second.odue == 0 or due > today:
+            return current_place
+    return queue, due
+
+
+def _changes_burying(col, first: Any, second: Any) -> bool:
+    """Whether Anki would bury other cards if the second one joined the first in the steps of days.
+
+    Anki buries siblings by queue, as the options of the answered card's home deck
+    say. An answer to a card with a step of days can bury siblings with such a step
+    and reviews, an answer to a review only reviews. No answer buries a card with a
+    shorter step, and new cards are treated alike. So an answer to the first card
+    could now bury the second, or no longer bury it, and an answer to the second
+    could bury a sibling that a review would leave.
+    """
+    is_review = second.queue == QUEUE_TYPE_REVIEW
+    if first.nid == second.nid:
+        options = col.decks.config_dict_for_deck_id(first.odid)
+        if options["buryInterdayLearning"] != (is_review and options["rev"]["bury"]):
+            return True
+    return (
+        is_review
+        and col.decks.config_dict_for_deck_id(second.odid)["buryInterdayLearning"]
+        and any(
+            card.queue == QUEUE_TYPE_DAY_LEARN_RELEARN
+            for card in second.note().cards()
+            if card.id != second.id
+        )
+    )
+
+
 def _deck_id_for_name(col, name: str) -> int | None:
     try:
         deck_id = col.decks.id_for_name(name)
@@ -1119,28 +932,22 @@ def _deck_id_for_name(col, name: str) -> int | None:
     return int(deck_id) if deck_id else None
 
 
-def _card_is_in_deck(col, card_id: int, deck_id: int) -> bool:
+def _card_in_deck(col, card_id: int, deck_id: int) -> Any | None:
     try:
         card = col.get_card(int(card_id))
     except Exception:
-        return False
-    return _int_attr(card, "did") == int(deck_id) and (_int_attr(card, "queue") or 0) >= 0
+        return None
+    if _int_attr(card, "did") != int(deck_id) or (_int_attr(card, "queue") or 0) < 0:
+        return None
+    return card
+
+
+def _card_is_in_deck(col, card_id: int, deck_id: int) -> bool:
+    return _card_in_deck(col, card_id, deck_id) is not None
 
 
 def _int_head(values: list[int] | tuple[int, ...], *, limit: int = 20) -> list[int]:
     return [int(value) for value in values[: int(limit)]]
-
-
-def _dedupe_card_ids(values: list[int]) -> list[int]:
-    seen: set[int] = set()
-    deduped: list[int] = []
-    for value in values:
-        normalized = int(value)
-        if normalized in seen:
-            continue
-        seen.add(normalized)
-        deduped.append(normalized)
-    return deduped
 
 
 def _card_id(card: Any) -> int:
@@ -1157,27 +964,32 @@ def _int_attr(obj: Any, name: str) -> int | None:
         return None
 
 
-def _positive_int_or_none(value: int | None) -> int | None:
-    if value is None:
+def latest_undo_step(col) -> int | None:
+    """The number of the step that Anki's Undo would take back now, if there is one.
+
+    ``undo_status().last_step`` is the last number given out. An operation that
+    changed nothing uses one up without leaving a step, and so do Undo, Redo and a
+    setting saved in the collection. Other add-ons can do that, or empty Anki's undo
+    list, right after an answer: Anki may tell them of it first.
+    """
+
+    status = col.undo_status()
+    if not status.undo:
         return None
-    try:
-        normalized = int(value)
-    except (TypeError, ValueError):
-        return None
-    return normalized if normalized > 0 else None
+    for step in range(int(status.last_step), 0, -1):
+        if _join_later_steps(col, step):  # There are none, so this changes nothing.
+            return step
+    raise LiveReviewDeckUndoError("RWKV could not find Anki's latest undo entry.")
 
 
-def _last_undo_step(col) -> int | None:
+def _join_later_steps(col, step: int) -> bool:
+    """Make one step of this one and all later ones, if Anki still has it."""
+
     try:
-        step = getattr(col.undo_status(), "last_step", None)
+        col.merge_undo_entries(int(step))
     except Exception:
-        return None
-    if step is None:
-        return None
-    try:
-        return int(step)
-    except (TypeError, ValueError):
-        return None
+        return False
+    return True
 
 
 def _merge_undo_entries(col, target: int) -> bool:
@@ -1200,15 +1012,10 @@ def _merge_undo_entries_if_requested(
     return bool(merge_undo and target is not None and _merge_undo_entries(col, int(target)))
 
 
-def _first_missing_review_id(col, review_ids) -> int | None:
+def _missing_review_ids(col, review_ids) -> tuple[int, ...]:
     ids = [int(review_id) for review_id in review_ids]
-    if not ids:
-        return None
-    existing = _existing_review_ids(col, ids)
-    for review_id in ids:
-        if review_id not in existing:
-            return review_id
-    return None
+    existing = _existing_review_ids(col, ids) if ids else set()
+    return tuple(review_id for review_id in ids if review_id not in existing)
 
 
 def _card_id_for_undoable_review_id(
@@ -1243,6 +1050,20 @@ def _sql_id_list(ids: list[int]) -> str:
 def _chunks(values: list[int], chunk_size: int):
     for start in range(0, len(values), max(1, int(chunk_size))):
         yield values[start : start + chunk_size]
+
+
+def _live_deck_card_ids(col, deck_id: int) -> tuple[int, ...]:
+    """The Live deck's cards, one more at most than the session puts there."""
+
+    return tuple(
+        int(card_id)
+        for card_id in col.db.list(
+            "select id from cards where did = ? and queue >= 0"
+            " order by case queue when 1 then 0 when 2 then 1 else 2 end, due, id limit ?",
+            int(deck_id),
+            LIVE_FILTERED_DECK_BUFFER_SIZE + 1,
+        )
+    )
 
 
 def _card_ids_in_deck(
@@ -1280,17 +1101,19 @@ def _with_merged_undo_if_possible(
     target: int | None,
     merge_undo: bool,
 ) -> LiveBridgeResult:
+    """Undo offers what was done in Anki, never the session's own deck update alone."""
+
     mergeable_statuses = {
         LiveBridgeStatus.REFILLED,
         LiveBridgeStatus.EMPTY,
         LiveBridgeStatus.STOPPED_LIMIT,
     }
-    if (
-        not result.merged_undo
-        and merge_undo
-        and target is not None
-        and result.status in mergeable_statuses
-        and _merge_undo_entries(col, target)
-    ):
-        return _with_merged_undo(result)
-    return result
+    if result.merged_undo or not merge_undo or result.status not in mergeable_statuses:
+        return result
+    if target is None:
+        # Another add-on has emptied Anki's undo list, so there is no step to join.
+        # Saving without an undo entry makes Anki forget the deck update as well.
+        col.update_cards([], skip_undo_entry=True)
+        return result
+    _merge_undo_entries(col, target)
+    return _with_merged_undo(result)

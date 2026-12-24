@@ -21,6 +21,9 @@ layout.txt
 venv/
 node_modules/
 
+# Material kept beside the source, such as files from problem reports: never commit it
+/references/
+
 # Generated vendored release contents
 vendor/
 vendor_runtime/

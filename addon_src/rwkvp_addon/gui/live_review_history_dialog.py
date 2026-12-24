@@ -1,6 +1,27 @@
 from __future__ import annotations
 
+from ..addon_config import (
+    addon_config_for_mw,
+    exclude_deleted_card_revlogs,
+    retain_multiple_model_generations,
+)
 from ..anki_api import find_cards
+from ..dataset_export import ensure_checkpoint_ready_from_load, load_review_data_for_checkpoint
+from ..evaluation_comparison import (
+    ComparisonCheckpointRequired,
+    ComparisonEvaluationError,
+    GenerationEvaluation,
+)
+from ..evaluation_predictions import load_current_evaluation_prediction_rows
+from ..live_review_comparison import (
+    LiveGenerationPredictions,
+    compare_live_sessions,
+    live_comparison_card_ids,
+    live_comparison_generations,
+    live_comparison_label,
+    live_comparison_records,
+    pair_live_generation_predictions,
+)
 from ..live_review_history import load_live_review_history
 from ..live_review_history_controller import (
     LiveReviewHistoryController,
@@ -8,7 +29,9 @@ from ..live_review_history_controller import (
 )
 from ..live_review_rmse import load_live_rmse_bin_context
 from ..live_review_stats import summarize_live_retention_records
-from ..progress import CancelledError
+from ..metrics import RWKVPredictionMode
+from ..progress import CancelledError, ProgressReporter
+from ..runtime import manager_for_mw
 from .web_dialog import WebDialogHost, widget_uses_dark_palette
 
 
@@ -20,6 +43,9 @@ def open_live_review_history(parent, store) -> None:
     collection = getattr(parent, "col", None)
     is_dark = widget_uses_dark_palette(parent)
     cutoff = _collection_day_cutoff(collection)
+    comparison_generations = live_comparison_generations(
+        include_deleted_reviews=not exclude_deleted_card_revlogs(addon_config_for_mw(parent)),
+    )
 
     def search_card_ids(query: str) -> tuple[int, ...]:
         if collection is None or getattr(parent, "col", None) is not collection:
@@ -36,6 +62,7 @@ def open_live_review_history(parent, store) -> None:
             include_fsrs=True,
             is_dark=is_dark,
             next_day_at_seconds=cutoff,
+            comparison_generations=comparison_generations,
         )
         progress.update(0, 1, "Preparing Live Review History display…")
         controller.prepare_display(progress)
@@ -86,10 +113,160 @@ class LiveReviewHistoryDialog(WebDialogHost):
         )
         self._history_controller.attach_rerender(self.rerender)
         self._history_controller.attach_metrics_loader(self.prepare_rmse_bins)
+        self._history_controller.attach_comparison_loader(self.load_comparison)
 
     @property
     def history_controller(self) -> LiveReviewHistoryController:
         return self._history_controller
+
+    def load_comparison(self, generation: str, *, allow_build: bool = False) -> None:
+        """Read one generation's forecasts for the saved answers, off the main thread.
+
+        This is the Calibration Graph's comparison path: that generation's
+        checkpoint is brought up to date, and its evaluation cache supplies one
+        forecast per review. A missing checkpoint is built only after the user
+        confirms, and kept only with Retain Multiple Model Generations. The
+        active generation uses the active checkpoint and its usual recovery.
+        """
+        from .common import ProgressStage, run_with_progress_stages
+        from .web_message import show_web_warning
+
+        controller = self._history_controller
+        if self.cleaned_up or controller.pending_compare_with != generation:
+            return
+        snapshot = controller.overview
+        records = live_comparison_records(snapshot)
+        if not records:
+            # Nothing saved to compare, so no model state is needed.
+            controller.finish_comparison(compare_live_sessions(
+                snapshot, LiveGenerationPredictions(generation, {}), progress=ProgressReporter(),
+            ))
+            return
+        if _live_session_active():
+            # The session keeps the model runtime until it ends; loading would
+            # wait for that without saying so.
+            controller.cancel_comparison(generation)
+            show_web_warning(
+                "Stop the Live Session before comparing with an RWKV generation.",
+                title=self.windowTitle(),
+                parent=self,
+            )
+            return
+        owner = self._collection_owner
+        collection = self.col
+        comparison = None
+        try:
+            manager = manager_for_mw(owner)
+            retain = retain_multiple_model_generations(addon_config_for_mw(owner))
+            if manager.model_generation != generation:
+                comparison = GenerationEvaluation(
+                    manager, generation, prediction_mode=RWKVPredictionMode.PER_REVIEW,
+                )
+                if comparison.needs_build and not allow_build:
+                    self._confirm_comparison_build(comparison, retain=retain)
+                    return
+        except Exception as exc:  # The choice must never stay pending.
+            controller.cancel_comparison(generation)
+            show_web_warning(str(exc), title=self.windowTitle(), parent=self)
+            return
+        card_ids = live_comparison_card_ids(snapshot)
+
+        def load_op(col, progress, _previous):
+            if col is None or col is not collection:
+                raise RuntimeError("The collection is no longer available.")
+            if comparison is not None:
+                return comparison.load_review_data(col, progress)
+            return load_review_data_for_checkpoint(
+                col, manager.store, manager, progress, allow_incremental=True,
+            )
+
+        def compare_op(_col, progress, review_load):
+            def compared(rows):
+                predictions = pair_live_generation_predictions(
+                    records, rows, generation=generation, progress=progress,
+                )
+                return compare_live_sessions(snapshot, predictions, progress=progress)
+
+            if comparison is not None:
+                return comparison.consume_prediction_rows(
+                    review_load, progress, card_ids=card_ids, consume=compared,
+                    allow_build=allow_build, retain=retain,
+                )
+            readiness = ensure_checkpoint_ready_from_load(
+                manager, review_load, progress, wait_for_save=True, capture_prediction_tail=True,
+            )
+            return compared(load_current_evaluation_prediction_rows(
+                readiness, manager.store, manager, progress,
+                prediction_mode=RWKVPredictionMode.PER_REVIEW, card_ids=card_ids,
+            ))
+
+        def success(result) -> None:
+            if not self.cleaned_up:
+                controller.finish_comparison(result)
+
+        def failure(exc: Exception) -> None:
+            if self.cleaned_up:
+                return
+            if isinstance(exc, ComparisonCheckpointRequired) and comparison is not None:
+                self._confirm_comparison_build(comparison, retain=retain)
+                return
+            controller.cancel_comparison(generation)
+            if comparison is not None or isinstance(exc, ComparisonEvaluationError):
+                # An alternate generation's failure never enters the active
+                # checkpoint's recovery.
+                show_web_warning(str(exc), title=self.windowTitle(), parent=self)
+                return
+            from .checkpoint_failure import handle_checkpoint_failure
+
+            handle_checkpoint_failure(
+                exc, lambda: self._retry_comparison(generation), parent=self,
+            )
+
+        def cancelled() -> None:
+            if not self.cleaned_up:
+                controller.cancel_comparison(generation)
+
+        run_with_progress_stages(
+            parent=self,
+            title="Live Review History",
+            label=f"Loading RWKV {live_comparison_label(generation)} predictions…",
+            stages=[
+                ProgressStage(load_op, uses_collection=True),
+                ProgressStage(compare_op, uses_collection=False),
+            ],
+            on_success=success,
+            on_failure=failure,
+            on_cancel=cancelled,
+        )
+
+    def _confirm_comparison_build(self, comparison, *, retain: bool) -> None:
+        from .web_message import ask_web_confirmation
+
+        generation = comparison.generation
+
+        def confirmed(accepted: bool) -> None:
+            if self.cleaned_up:
+                return
+            controller = self._history_controller
+            if accepted and controller.pending_compare_with == generation:
+                self.load_comparison(generation, allow_build=True)
+            else:
+                controller.cancel_comparison(generation)
+
+        ask_web_confirmation(
+            parent=self,
+            title="Build comparison model",
+            message=comparison.build_warning(retain=retain),
+            confirm_label="Okay",
+            cancel_label="Cancel",
+            on_result=confirmed,
+        )
+
+    def _retry_comparison(self, generation: str) -> None:
+        """After Continue Anyway, choose the generation again as the page would."""
+        controller = self._history_controller
+        if not self.cleaned_up and controller.pending_compare_with is None:
+            controller.choose_compare_with(generation)
 
     def prepare_rmse_bins(self) -> None:
         """On demand, load bins once and calculate the selected metrics off-thread."""
@@ -183,6 +360,13 @@ class LiveReviewHistoryDialog(WebDialogHost):
                 "to Evaluation Metrics to retry.",
             ),
         )
+
+
+def _live_session_active() -> bool:
+    """Whether a Live Session holds the model runtime (it does until it ends)."""
+    from .live_review_bridge import active_live_review_session
+
+    return active_live_review_session() is not None
 
 
 def _collection_day_cutoff(col) -> int | None:

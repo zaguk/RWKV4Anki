@@ -1,14 +1,18 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable
-from dataclasses import dataclass
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field, replace
 from statistics import mean
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from .review_load_policy import active_desired_retention, prediction_below_retention
 from .review_rows import ReviewData, prediction_rows_for_card_ids
 from .rwkv_curve_predictions import curve_probabilities_for_prediction_rows
 from .rwkv_modes import RetrievabilityMode as RetrievabilityMode
+
+if TYPE_CHECKING:
+    from .anki_api import DeckRetention
 
 
 @dataclass(frozen=True)
@@ -22,6 +26,11 @@ class CardPrediction:
     # The generation cannot predict this card at all (v2o without a retained
     # answer): skipped, but never logged as an invalid prediction.
     unavailable: bool = False
+    # The card's row of a Live Session's DR table, when known
+    # (``anki_api.deck_retention_by_card``): its own deck's DR in Anki and the
+    # deck's saved Same-day DR (None follows DR).
+    desired_retention: float | None = None
+    same_day_desired_retention: float | None = None
 
 
 @dataclass(frozen=True)
@@ -32,6 +41,11 @@ class RetrievabilitySummary:
     skipped_count: int = 0
     total_count: int = 0
     invalid_predictions: tuple[CardPrediction, ...] = ()
+    # Among the predicted cards whose desired retention is known: how many
+    # there are, and how many are below it, in all and per bin.
+    desired_known_count: int = 0
+    below_desired_count: int = 0
+    below_desired_bins: list[int] = field(default_factory=list)
 
 
 def predict_card_retrievability(
@@ -136,6 +150,75 @@ def card_ids_for_retrievability_bin(
     ]
 
 
+def with_desired_retention(
+    predictions: Iterable[CardPrediction],
+    retention_by_card: Mapping[int, DeckRetention],
+) -> list[CardPrediction]:
+    """Attach each card's DR and Same-day DR; a card without a row keeps None."""
+
+    attached: list[CardPrediction] = []
+    for prediction in predictions:
+        row = retention_by_card.get(int(prediction.card_id))
+        attached.append(
+            replace(
+                prediction,
+                desired_retention=None if row is None else float(row.desired_retention),
+                same_day_desired_retention=(
+                    None if row is None else row.same_day_desired_retention
+                ),
+            )
+        )
+    return attached
+
+
+def target_retention(prediction: CardPrediction) -> float | None:
+    """The DR a Live Session holds the card to at the prediction time.
+
+    Live's rule (``active_desired_retention``): a card last reviewed on the
+    prediction's day has its deck's Same-day DR, when the deck has one; every
+    other card has its deck's DR.
+    """
+
+    desired = prediction.desired_retention
+    if desired is None:
+        return None
+    return active_desired_retention(
+        desired,
+        prediction.same_day_desired_retention,
+        elapsed_days=prediction.elapsed_days,
+    )
+
+
+def has_desired_retention(prediction: CardPrediction) -> bool:
+    """Whether the card was predicted and its target retention is known."""
+
+    target = target_retention(prediction)
+    return (
+        math.isfinite(prediction.retrievability)
+        and target is not None
+        and math.isfinite(target)
+    )
+
+
+def is_below_desired_retention(prediction: CardPrediction) -> bool:
+    """Below its target retention by the rule Live Sessions use: strictly less."""
+
+    target = target_retention(prediction)
+    return (
+        target is not None
+        and has_desired_retention(prediction)
+        and prediction_below_retention(prediction.retrievability, target)
+    )
+
+
+def card_ids_below_desired_retention(predictions: Iterable[CardPrediction]) -> list[int]:
+    return [
+        int(prediction.card_id)
+        for prediction in predictions
+        if is_below_desired_retention(prediction)
+    ]
+
+
 def card_id_search(card_ids: Iterable[int]) -> str:
     unique_ids: list[int] = []
     seen: set[int] = set()
@@ -161,10 +244,13 @@ def summarize_retrievability(
     values = [row.retrievability for row in valid_rows]
     bin_count = int(round(1.0 / bin_size))
     counts = [0 for _ in range(bin_count)]
-    for value in values:
-        index = retrievability_bin_index(value, bin_size=bin_size)
+    below_counts = [0 for _ in range(bin_count)]
+    for row in valid_rows:
+        index = retrievability_bin_index(row.retrievability, bin_size=bin_size)
         assert index is not None
         counts[index] += 1
+        if is_below_desired_retention(row):
+            below_counts[index] += 1
     bins = [
         (index * bin_size, (index + 1) * bin_size, count)
         for index, count in enumerate(counts)
@@ -176,6 +262,9 @@ def summarize_retrievability(
         skipped_count=len(skipped_rows),
         total_count=len(rows),
         invalid_predictions=invalid_rows,
+        desired_known_count=sum(1 for row in valid_rows if has_desired_retention(row)),
+        below_desired_count=sum(below_counts),
+        below_desired_bins=below_counts,
     )
 
 

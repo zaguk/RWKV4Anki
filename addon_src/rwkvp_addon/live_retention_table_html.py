@@ -14,16 +14,27 @@ from .live_review_stats import (
 )
 from .modal_html import ModalField, render_field
 
-RETENTION_IMPROVEMENT_HELP = (
-    "Improvement = RWKV absolute retention error / FSRS absolute retention error × 100. "
-    "Below 100% favors RWKV; above 100% favors FSRS. "
-    "N/A when the FSRS error is zero or either error is unavailable."
-)
-LOG_LOSS_IMPROVEMENT_HELP = (
-    "Improvement = RWKV LogLoss / FSRS LogLoss × 100. "
-    "Below 100% favors RWKV; above 100% favors FSRS. "
-    "N/A when FSRS LogLoss is zero or either score is unavailable."
-)
+
+def retention_improvement_help(comparison: str = "FSRS") -> str:
+    """Retention Improvement help; ``comparison`` names the compared model."""
+    return (
+        f"Improvement = RWKV absolute retention error / {comparison} absolute retention "
+        f"error × 100. Below 100% favors RWKV; above 100% favors {comparison}. "
+        f"N/A when the {comparison} error is zero or either error is unavailable."
+    )
+
+
+def log_loss_improvement_help(comparison: str = "FSRS") -> str:
+    """LogLoss Improvement help; ``comparison`` names the compared model."""
+    return (
+        f"Improvement = RWKV LogLoss / {comparison} LogLoss × 100. "
+        f"Below 100% favors RWKV; above 100% favors {comparison}. "
+        f"N/A when {comparison} LogLoss is zero or either score is unavailable."
+    )
+
+
+RETENTION_IMPROVEMENT_HELP = retention_improvement_help()
+LOG_LOSS_IMPROVEMENT_HELP = log_loss_improvement_help()
 
 
 def render_live_comparison_selector(name: str, *, log_loss: bool = False) -> str:

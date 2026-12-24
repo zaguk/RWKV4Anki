@@ -89,7 +89,6 @@ MINIMUM_REVIEW_WIDENING_EXTRA_PERCENT_CONFIG_KEY = "minimum_review_widening_extr
 CURVE_RESCHEDULING_CONFIG_KEY = "experimental_enable_curve_rescheduling"
 EXPERIMENTAL_SHORT_TERM_RESCHEDULING_CONFIG_KEY = "experimental_enable_short_term_rescheduling"
 ACTIVE_REVIEW_PROTOTYPE_CONFIG_KEY = "experimental_enable_active_review_prototype"
-ADAPTIVE_DESIRED_RETENTION_CONFIG_KEY = "experimental_enable_adaptive_desired_retention"
 EXPERIMENTAL_BEHAVIOR_LAB_CONFIG_KEY = "experimental_enable_behavior_lab"
 DEFAULT_MINIMUM_REVIEW_WIDENING_EXTRA_PERCENT = max(
     1,
@@ -130,7 +129,6 @@ def default_addon_config() -> dict[str, Any]:
                 DEFAULT_MINIMUM_REVIEW_WIDENING_EXTRA_PERCENT
             ),
             ACTIVE_REVIEW_PROTOTYPE_CONFIG_KEY: True,
-            ADAPTIVE_DESIRED_RETENTION_CONFIG_KEY: False,
             EXPERIMENTAL_BEHAVIOR_LAB_CONFIG_KEY: False,
             CURVE_RESCHEDULING_CONFIG_KEY: False,
             EXPERIMENTAL_SHORT_TERM_RESCHEDULING_CONFIG_KEY: False,
@@ -152,8 +150,8 @@ def normalized_addon_config(config: Mapping[str, Any] | None) -> dict[str, Any]:
         normalized[USE_FP16_STATE_CONFIG_KEY] = False
     if source_config and MODEL_GENERATION_CONFIG_KEY not in source_config:
         # Configs saved by releases before generation selection are v1 configs.
-        # A fresh install receives config.json, which carries the explicit v1
-        # default, while a legacy mapping must not silently switch model/state.
+        # A fresh install receives config.json, which names its generation, while
+        # a legacy mapping must not silently switch model/state.
         normalized[MODEL_GENERATION_CONFIG_KEY] = _legacy_model_generation(source_config)
         # v1 releases calculated curves by default. A sparse legacy mapping
         # must inherit that generation's old default instead of the fresh-install
@@ -186,7 +184,6 @@ def normalized_addon_config(config: Mapping[str, Any] | None) -> dict[str, Any]:
             CALCULATE_FORGETTING_CURVES_CONFIG_KEY,
             CARD_INFO_INTERVALS_CONFIG_KEY,
             CARD_INFO_FORGETTING_CURVE_GRAPH_CONFIG_KEY,
-            ADAPTIVE_DESIRED_RETENTION_CONFIG_KEY,
             CURVE_RESCHEDULING_CONFIG_KEY,
             EXPERIMENTAL_SHORT_TERM_RESCHEDULING_CONFIG_KEY,
             EXPERIMENTAL_BEHAVIOR_LAB_CONFIG_KEY,
@@ -242,6 +239,7 @@ def normalized_addon_config(config: Mapping[str, Any] | None) -> dict[str, Any]:
     # user configurations instead of preserving it as an unknown nested key.
     normalized.pop("rwkv_prediction_caches", None)
     normalized.pop("experimental_enable_additional_feature_prediction_correction", None)
+    normalized.pop("experimental_enable_adaptive_desired_retention", None)
     return normalized
 
 
@@ -321,11 +319,12 @@ def addon_config_for_mw(mw) -> dict[str, Any]:
             user_config = addon_meta(addon).get("config", {})
         except (AttributeError, TypeError):
             user_config = {}
-        if not user_config and has_existing_generation_state():
-            # No stored config, but earlier v1/v5o use left checkpoint state:
-            # this is an existing installation, not a fresh one (D2).
-            config[MODEL_GENERATION_CONFIG_KEY] = V1_MODEL_GENERATION
-            config[MODEL_CONFIG_KEY] = DEFAULT_MODEL_ID
+        earlier = None if user_config else existing_installation_generation()
+        if earlier is not None:
+            # No stored config, but earlier use left checkpoints: this is an
+            # existing installation, not a fresh one (v2o goal D2).
+            config[MODEL_GENERATION_CONFIG_KEY] = earlier
+            config[MODEL_CONFIG_KEY] = default_model_id_for_generation(earlier)
         elif (
             isinstance(user_config, Mapping)
             and user_config
@@ -340,7 +339,8 @@ def addon_config_for_mw(mw) -> dict[str, Any]:
 
 
 def _legacy_model_generation(config: Mapping[str, Any]) -> str:
-    return legacy_model_generation(config.get(MODEL_CONFIG_KEY))
+    # A removed generation's model (v5o) selects the fresh-install generation.
+    return normalize_model_generation(legacy_model_generation(config.get(MODEL_CONFIG_KEY)))
 
 
 def is_retired_v2o_config(config: Mapping[str, Any] | None) -> bool:
@@ -355,45 +355,56 @@ def is_retired_v2o_config(config: Mapping[str, Any] | None) -> bool:
     )
 
 
-def has_existing_generation_state(user_files_root=None) -> bool:
-    """True when a profile already holds v1/v5o checkpoint state.
+# What the checkpoints of an installation without stored settings say about the
+# generation it was using, in this order. v1 also had the first two folders, and
+# keeps the installations that hold the removed v5o's checkpoints.
+_EARLIER_CHECKPOINT_FOLDERS = (
+    (V1_MODEL_GENERATION, (".", "checkpoints", "checkpoints/v1", "checkpoints/v5")),
+    (V2O_MODEL_GENERATION, ("checkpoints/v2o",)),
+)
 
-    Anki returns config.json defaults when an installation never stored its own
-    config. An installation that has nevertheless used the add-on keeps the v1
-    generation it was using rather than inheriting the v2o fresh-install default
-    (v2o goal D2). Current v2o state lives only under checkpoints/v2o/.
+
+def existing_installation_generation(user_files_root=None) -> str | None:
+    """The generation an installation without stored settings was using, or None.
+
+    Anki returns config.json defaults when an installation has no stored config.
+    One whose profiles hold checkpoints has nevertheless used the add-on and keeps
+    its generation rather than inheriting the fresh-install default (v2o goal D2,
+    v3o goal D31). For v1 it is an installation that never saved its settings; v2o
+    was stored before its first checkpoint (v2o goal D30), so for v2o it is one
+    that lost them. v5o's folder still counts: generation_removal deletes it only
+    after this is decided. None means a fresh installation.
     """
 
     root = (USER_FILES_ROOT if user_files_root is None else user_files_root) / "profiles"
     try:
         profiles = [path for path in root.iterdir() if path.is_dir()]
     except OSError:
-        return False
-    for profile in profiles:
-        candidates = (
-            profile / "checkpoint_manifest.json",
-            profile / "checkpoints" / "checkpoint_manifest.json",
-            profile / "checkpoints" / "v1" / "checkpoint_manifest.json",
-            profile / "checkpoints" / "v5" / "checkpoint_manifest.json",
-        )
-        try:
-            if any(candidate.is_file() for candidate in candidates):
-                return True
-        except OSError:
-            continue
-    return False
+        return None
+    for generation, folders in _EARLIER_CHECKPOINT_FOLDERS:
+        for profile in profiles:
+            try:
+                if any(
+                    (profile / folder / "checkpoint_manifest.json").is_file()
+                    for folder in folders
+                ):
+                    return generation
+            except OSError:
+                continue
+    return None
 
 
 def remember_initial_model_generation_for_mw(mw) -> bool:
     """Store the generation an installation starts on, the first time it is resolved.
 
     Anki keeps nothing for an installation that never saved its settings, so
-    ``addon_config_for_mw`` tells a fresh installation (v2o) from an earlier
-    one (v1) by the checkpoint files it finds (v2o goal D2). That only holds
-    until the installation creates such files itself: a retained generation
-    comparison publishes v1 and v5o checkpoints, and a fresh v2o installation
-    would read as an earlier one from then on. Storing the answer once ends
-    the guessing.
+    ``addon_config_for_mw`` tells a fresh installation from an earlier one by
+    the checkpoint files it finds (v2o goal D2). That only holds until the
+    installation creates such files itself: a retained generation comparison
+    publishes checkpoints of every generation, and a fresh installation would
+    read as an earlier one from then on. Storing the answer once ends the
+    guessing, and keeps the installation on its generation when a later release
+    changes what new installations start on.
 
     Only the generation and its model are stored. Every other setting keeps
     following the shipped defaults, exactly as before. Returns whether
@@ -769,14 +780,6 @@ def active_review_prototype_enabled(config: Mapping[str, Any] | None) -> bool:
     if not config:
         return True
     return bool(config.get(ACTIVE_REVIEW_PROTOTYPE_CONFIG_KEY, True))
-
-
-def adaptive_desired_retention_enabled(config: Mapping[str, Any] | None) -> bool:
-    if not calculate_forgetting_curves(config):
-        return False
-    if not config:
-        return False
-    return bool(config.get(ADAPTIVE_DESIRED_RETENTION_CONFIG_KEY, False))
 
 
 def behavior_lab_enabled(config: Mapping[str, Any] | None) -> bool:

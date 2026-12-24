@@ -51,6 +51,11 @@ class GraphBar:
     color: str
     tooltip: str
     clickable: bool
+    # The bar's cards below their desired retention, drawn striped from the
+    # bottom of the bar.
+    below_desired_count: int = 0
+    below_desired_y: float = 0.0
+    below_desired_height: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -64,10 +69,29 @@ class GraphModel:
     bars: list[GraphBar]
     x_ticks: list[int]
     y_ticks: list[int]
+    desired_known_count: int = 0
+    below_desired_count: int = 0
+
+
+# The bridge action of the Below DR count, which opens those cards in the
+# Browser.
+OPEN_BELOW_DESIRED_ACTION = "open-below-desired-retention"
+_BELOW_DESIRED_PATTERN_ID = "rwkvp-below-desired-hatch"
+# "DR", as the Live Session window's labels say; the help says it in full.
+BELOW_DESIRED_LABEL = "Below DR"
+BELOW_DESIRED_HELP = (
+    "Cards whose retrievability is below the desired retention (DR) of their own "
+    "deck in Anki: the deck's own value if it has one, otherwise its preset's. A card "
+    "last reviewed on the day of the prediction is held to its deck's Same-day DR "
+    "instead, as in a Live Session. The Live Session and Generate Filtered Deck "
+    "windows start from the same values and set Same-day DR. Striped parts of the "
+    "bars are these cards; the number opens them in the Browser."
+)
 
 
 def graph_model(summary: RetrievabilitySummary) -> GraphModel:
     counts = [max(0, int(count)) for _low, _high, count in summary.bins]
+    below_counts = list(summary.below_desired_bins)
     max_count = max(counts, default=0)
     y_ticks = nice_count_ticks(max_count)
     y_axis_max = max(y_ticks)
@@ -84,8 +108,17 @@ def graph_model(summary: RetrievabilitySummary) -> GraphModel:
         width = max(0.0, high_x - x - 1)
         y = GEOMETRY.y_for_count(count, y_axis_max)
         height = GEOMETRY.plot_bottom - y
+        below_count = (
+            min(count, max(0, int(below_counts[bucket_index])))
+            if bucket_index < len(below_counts)
+            else 0
+        )
+        below_y = GEOMETRY.y_for_count(below_count, y_axis_max)
         percent = f"{low_percent}%-{high_percent}%"
         cards = "card" if count == 1 else "cards"
+        tooltip = f"{count} {cards} with {percent} retrievability"
+        if below_count:
+            tooltip += f", {below_count} below desired retention"
         bars.append(
             GraphBar(
                 bucket_index=bucket_index,
@@ -97,8 +130,11 @@ def graph_model(summary: RetrievabilitySummary) -> GraphModel:
                 width=width,
                 height=height,
                 color=rdylgn_color(high_percent),
-                tooltip=f"{count} {cards} with {percent} retrievability",
+                tooltip=tooltip,
                 clickable=count > 0,
+                below_desired_count=below_count,
+                below_desired_y=below_y,
+                below_desired_height=GEOMETRY.plot_bottom - below_y,
             )
         )
     average = finite_number_or_none(summary.average)
@@ -112,6 +148,8 @@ def graph_model(summary: RetrievabilitySummary) -> GraphModel:
         bars=bars,
         x_ticks=list(PERCENT_TICKS),
         y_ticks=y_ticks,
+        desired_known_count=max(0, int(summary.desired_known_count)),
+        below_desired_count=max(0, int(summary.below_desired_count)),
     )
 
 
@@ -126,6 +164,10 @@ def render_retrievability_graph_fragment(summary: RetrievabilitySummary) -> str:
         if not model.skipped_count
         else f"<span>Skipped non-finite: {model.skipped_count:,}</span>"
     )
+    # Without a desired retention for any card there is nothing to mark.
+    shows_desired = model.desired_known_count > 0
+    pattern = _below_desired_pattern_svg() if shows_desired else ""
+    below_desired = _below_desired_summary(model) if shows_desired else ""
     no_data = "" if model.count else render_empty_chart_state(GEOMETRY)
     y_ticks = render_count_y_ticks(
         model.y_ticks,
@@ -144,6 +186,7 @@ def render_retrievability_graph_fragment(summary: RetrievabilitySummary) -> str:
   </p>
   <svg class="rwkv-chart" viewBox="{GEOMETRY.view_box}" role="img"
        aria-label="Card retrievability histogram">
+    {pattern}
     {render_plot_background(GEOMETRY)}
     <g class="rwkvp-bars">
 {bars}
@@ -157,6 +200,7 @@ def render_retrievability_graph_fragment(summary: RetrievabilitySummary) -> str:
   <div class="rwkv-chart-summary">
     <div><span>Average retrievability</span><strong>{average}</strong></div>
     <div><span>Cards</span><strong>{model.count:,}</strong></div>
+    {below_desired}
     {invalid}
   </div>
 </section>
@@ -166,6 +210,56 @@ def render_retrievability_graph_fragment(summary: RetrievabilitySummary) -> str:
         feature_css=_RETRIEVABILITY_CSS,
         feature_script=_BUCKET_INTERACTION_SCRIPT,
     )
+
+
+def _below_desired_pattern_svg() -> str:
+    # Dark and light stripes, so the marking shows on every bar color in both
+    # themes without hiding the bar's own color.
+    return f"""<defs>
+      <pattern id="{_BELOW_DESIRED_PATTERN_ID}" width="6" height="6"
+               patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+        <line class="rwkvp-below-desired-stripe-dark" x1="1" y1="0" x2="1" y2="6" />
+        <line class="rwkvp-below-desired-stripe-light" x1="4" y1="0" x2="4" y2="6" />
+      </pattern>
+    </defs>"""
+
+
+def _below_desired_summary(model: GraphModel) -> str:
+    count = model.below_desired_count
+    swatch = (
+        '<svg class="rwkvp-below-desired-swatch" viewBox="0 0 12 12" aria-hidden="true" '
+        'focusable="false"><rect class="rwkvp-below-desired-swatch-base" width="12" '
+        f'height="12" /><rect width="12" height="12" fill="url(#{_BELOW_DESIRED_PATTERN_ID})" />'
+        "</svg>"
+    )
+    value_text = html.escape(f"{count:,} ({_share_text(count, model.desired_known_count)})")
+    if count:
+        cards = "card" if count == 1 else "cards"
+        value = (
+            '<button type="button" class="rwkv-button rwkv-button--secondary '
+            f'rwkvp-below-desired-open" data-rwkv-action="{OPEN_BELOW_DESIRED_ACTION}" '
+            f'aria-label="Open the {count:,} {cards} below desired retention in the Browser">'
+            f"{value_text}</button>"
+        )
+    else:
+        value = f"<strong>{value_text}</strong>"
+    help_text = html.escape(BELOW_DESIRED_HELP, quote=True)
+    return (
+        '<div class="rwkvp-below-desired">'
+        f'<span class="rwkv-help-surface" tabindex="0" data-rwkv-tooltip="{help_text}">'
+        f"{swatch}{BELOW_DESIRED_LABEL}</span>{value}</div>"
+    )
+
+
+def _share_text(count: int, total: int) -> str:
+    if total <= 0:
+        return "0%"
+    share = count / total * 100
+    if 0 < share < 1:
+        return "<1%"
+    if 99 < share < 100:
+        return ">99%"
+    return f"{share:.0f}%"
 
 
 def rdylgn_color(percent: float) -> str:
@@ -191,9 +285,17 @@ def _bar_svg(bar: GraphBar) -> str:
         if bar.clickable
         else ""
     )
+    below_desired = (
+        f"""
+      <rect class="rwkvp-bar-below-desired" x="{bar.x:.2f}" y="{bar.below_desired_y:.2f}"
+            width="{bar.width:.2f}" height="{bar.below_desired_height:.2f}"
+            fill="url(#{_BELOW_DESIRED_PATTERN_ID})" />"""
+        if bar.below_desired_count
+        else ""
+    )
     return f"""
       <rect class="rwkvp-bar" x="{bar.x:.2f}" y="{bar.y:.2f}" width="{bar.width:.2f}"
-            height="{bar.height:.2f}" fill="{bar.color}" />
+            height="{bar.height:.2f}" fill="{bar.color}" />{below_desired}
       <rect class="rwkv-chart-hit rwkvp-bar-hit" x="{bar.x:.2f}"
             y="{GEOMETRY.plot_top:.2f}" width="{bar.width:.2f}"
             height="{GEOMETRY.plot_height:.2f}"
@@ -252,6 +354,38 @@ _RETRIEVABILITY_CSS = """
 }
 .rwkvp-retrievability-graph .rwkv-chart-empty rect {
   opacity: 0.04;
+}
+.rwkvp-below-desired-stripe-dark,
+.rwkvp-below-desired-stripe-light {
+  stroke-width: 1.5;
+}
+.rwkvp-below-desired-stripe-dark {
+  stroke: rgba(0, 0, 0, 0.55);
+}
+.rwkvp-below-desired-stripe-light {
+  stroke: rgba(255, 255, 255, 0.6);
+}
+.rwkvp-bar-below-desired {
+  pointer-events: none;
+}
+.rwkvp-retrievability-graph .rwkv-chart-summary .rwkvp-below-desired {
+  align-items: center;
+}
+.rwkvp-retrievability-graph .rwkv-chart-summary .rwkvp-below-desired span {
+  align-items: center;
+}
+.rwkvp-below-desired-swatch {
+  flex: none;
+  height: 12px;
+  width: 12px;
+}
+.rwkvp-below-desired-swatch-base {
+  fill: currentColor;
+  opacity: 0.35;
+}
+.rwkvp-retrievability-graph .rwkvp-below-desired-open {
+  min-height: 0;
+  padding: 2px 8px;
 }
 """
 

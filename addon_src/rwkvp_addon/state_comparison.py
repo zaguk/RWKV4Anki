@@ -10,8 +10,6 @@ from typing import Any, Protocol
 
 from .checkpoint_storage import rust_checkpoint_identity_counts
 from .compact_review_data import PackedProcessReviewRows
-from .compact_v5o_history import PackedV5oReviewRows
-from .constants import USER_FILES_ROOT
 from .metrics import (
     EvaluationScope,
     MetricResult,
@@ -22,10 +20,9 @@ from .model_generation import (
     DEFAULT_MODEL_GENERATION,
     MODEL_GENERATIONS,
     model_generation_capabilities,
-    model_generation_choice_label,
     model_generation_label,
     model_generation_uses_exact_timestamps,
-    model_generation_uses_v5o,
+    model_generation_uses_raw_collection,
     normalize_model_generation,
 )
 from .model_storage import RETIRED_MODEL_IDS, default_model_id_for_generation
@@ -40,7 +37,6 @@ from .rwkv_processing import new_rwkvp_runtime, process_review_rows_with_predict
 from .rwkv_runtime_resources import release_runtime_resources
 from .v2o_inputs import V2oInputContext
 from .v2o_runtime import rebuild_v2o_with_fallback, v2o_snapshot_query_flags
-from .v5o_review_rows import V5oInputContext
 
 DELETED_REVIEWS_COMPARISON = "deleted-reviews"
 GENERATIONS_COMPARISON = "generations"
@@ -152,7 +148,7 @@ def deleted_review_comparison_plan(
         include_deleted_reviews=False,
         rows=current_rows,
         day_offset_adjustment=int(without_deleted_day_offset_adjustment),
-        input_context=_history_policy_context(input_context, include_deleted=False),
+        input_context=input_context,
     )
     with_deleted = ImmediateStateComparisonVariant(
         key="with-deleted-reviews",
@@ -222,7 +218,7 @@ def model_deleted_review_matrix_plan(
                     day_offset_adjustment=(
                         0 if include_deleted else int(without_deleted_day_offset_adjustment)
                     ),
-                    input_context=_history_policy_context(input_context, include_deleted),
+                    input_context=input_context,
                 )
             )
             if model_id == selected_model and include_deleted == bool(
@@ -258,7 +254,6 @@ def generation_comparison_plan(
     current_review_count: int,
     process_many_mode: str,
     input_context: RuntimeInputContext | None = None,
-    v5o_review_data: ReviewData | None = None,
     v2o_review_data: ReviewData | None = None,
     v2o_rows_follow_policy: bool = False,
     state_precision: str = "fp32",
@@ -273,17 +268,17 @@ def generation_comparison_plan(
     variants = tuple(
         ImmediateStateComparisonVariant(
             key=f"generation-{generation}",
-            label=f"{model_generation_choice_label(generation)} · {model_id}",
+            label=f"{model_generation_label(generation)} · {model_id}",
             model_id=model_id,
             include_deleted_reviews=bool(include_deleted_reviews),
             rows=_generation_variant_rows(
                 generation, bool(include_deleted_reviews), rows, rows,
-                v5o_review_data=v5o_review_data, v2o_review_data=v2o_review_data,
+                v2o_review_data=v2o_review_data,
                 v2o_rows_follow_policy=v2o_rows_follow_policy,
             ),
             input_context=_generation_variant_context(
                 generation, bool(include_deleted_reviews), input_context,
-                v5o_review_data=v5o_review_data, v2o_review_data=v2o_review_data,
+                v2o_review_data=v2o_review_data,
                 v2o_rows_follow_policy=v2o_rows_follow_policy,
             ),
             model_generation=generation,
@@ -322,7 +317,6 @@ def generation_model_deleted_review_matrix_plan(
     process_many_mode: str,
     without_deleted_day_offset_adjustment: int = 0,
     input_context: RuntimeInputContext | None = None,
-    v5o_review_data: ReviewData | None = None,
     v2o_review_data: ReviewData | None = None,
     v2o_current_review_data: ReviewData | None = None,
     state_precision: str = "fp32",
@@ -334,7 +328,7 @@ def generation_model_deleted_review_matrix_plan(
     is; without it they filter ``v2o_review_data`` row by row.
 
     Model identifiers remain paired with the generation that owns their bundled
-    artifact. The matrix therefore never tries to load a v1 model through v5o,
+    artifact. The matrix therefore never tries to load a v1 model through v2o,
     or vice versa.
     """
 
@@ -372,25 +366,24 @@ def generation_model_deleted_review_matrix_plan(
                     ImmediateStateComparisonVariant(
                         key=key,
                         label=(
-                            f"{model_generation_choice_label(generation)} · {model_id} · "
+                            f"{model_generation_label(generation)} · {model_id} · "
                             f"{history_label}"
                         ),
                         model_id=model_id,
                         include_deleted_reviews=include_deleted,
                         rows=_generation_variant_rows(
                             generation, include_deleted, all_rows, current_rows,
-                            v5o_review_data=v5o_review_data,
                             v2o_review_data=v2o_variant_data,
                             v2o_rows_follow_policy=v2o_loaded_for_policy,
                         ),
                         day_offset_adjustment=(
                             0
-                            if include_deleted or generation in {"v5o", "v2o"}
+                            if include_deleted
+                            or model_generation_uses_exact_timestamps(generation)
                             else int(without_deleted_day_offset_adjustment)
                         ),
                         input_context=_generation_variant_context(
                             generation, include_deleted, input_context,
-                            v5o_review_data=v5o_review_data,
                             v2o_review_data=v2o_variant_data,
                             v2o_rows_follow_policy=v2o_loaded_for_policy,
                         ),
@@ -695,7 +688,7 @@ def evaluate_immediate_state_variant(
         progress.check_cancelled()
         progress.update(0, total, f"Loading {model_id}")
         if day_offset_adjustment:
-            if isinstance(rows, (PackedProcessReviewRows, PackedV5oReviewRows)):
+            if isinstance(rows, PackedProcessReviewRows):
                 effective_rows = [dict(row) for row in rows]
             _adjust_day_offsets(effective_rows, day_offset_adjustment)
             rows_adjusted = True
@@ -706,15 +699,11 @@ def evaluate_immediate_state_variant(
             state_precision=state_precision,
         )
         progress.check_cancelled()
-        if isinstance(input_context, V5oInputContext):
-            runtime.rebuild_retained_history(
-                [], cards=input_context.catalog_rows(),
-                rollover_phase_ms=input_context.rollover_phase_ms,
-                mode=str(process_many_mode),
-            )
         if isinstance(input_context, V2oInputContext) and process_rows is None:
             # v2o builds by whole-snapshot replay (v2o goal D18).
-            progress.update(0, total, "Building disposable v2o state")
+            progress.update(
+                0, total, f"Building disposable {model_generation_label(model_generation)} state"
+            )
             records = rebuild_v2o_with_fallback(
                 runtime, effective_rows, input_context,
                 use_gpu=str(process_many_mode) == "gpu",
@@ -733,9 +722,8 @@ def evaluate_immediate_state_variant(
             )
         progress.check_cancelled()
         progress.update(len(rows), total, "Calculating RMSE(bins), LogLoss and AUC")
-        if target_review_ids is None and (
-            model_generation_uses_v5o(model_generation)
-            or normalize_model_generation(model_generation) == "v2o"
+        if target_review_ids is None and model_generation_uses_exact_timestamps(
+            model_generation
         ):
             target_review_ids = frozenset(
                 _variant_scoreable_review_ids(
@@ -870,17 +858,15 @@ def _generation_variant_rows(
     all_rows: ComparisonReviewRows,
     current_rows: ComparisonReviewRows,
     *,
-    v5o_review_data: ReviewData | None,
     v2o_review_data: ReviewData | None,
     v2o_rows_follow_policy: bool = False,
 ) -> ComparisonReviewRows:
-    if generation == "v5o":
-        return _v5_history_rows(_v5_data(v5o_review_data), include_deleted)
-    if generation == "v2o":
+    if model_generation_uses_raw_collection(generation):
+        # v3o reads v2o's history (v3o goal D21).
         data = _v2o_data(v2o_review_data)
         # A history loaded under the variant's own policy is used as it is.
         # Otherwise the policy is applied here, row by row.
-        return data.rows if v2o_rows_follow_policy else _v5_history_rows(data, include_deleted)
+        return data.rows if v2o_rows_follow_policy else _policy_history_rows(data, include_deleted)
     return all_rows if include_deleted else current_rows
 
 
@@ -889,47 +875,30 @@ def _generation_variant_context(
     include_deleted: bool,
     input_context: RuntimeInputContext | None,
     *,
-    v5o_review_data: ReviewData | None,
     v2o_review_data: ReviewData | None,
     v2o_rows_follow_policy: bool = False,
 ) -> RuntimeInputContext | None:
-    if generation == "v5o":
-        return _history_policy_context(
-            V5oInputContext.from_review_data(_v5_data(v5o_review_data)), include_deleted,
-        )
-    if generation == "v2o":
+    if model_generation_uses_raw_collection(generation):
         data = _v2o_data(v2o_review_data)
         # Rows follow the policy; the catalog is the current collection, so a
         # deleted card's rows (history included) are reconstructed natively.
         if v2o_rows_follow_policy:
             return V2oInputContext.from_review_data(data)
         return V2oInputContext.from_review_data(
-            replace(data, rows=_v5_history_rows(data, include_deleted)),
+            replace(data, rows=_policy_history_rows(data, include_deleted)),
         )
     return input_context
 
 
 def _v2o_data(data: ReviewData | None) -> ReviewData:
+    # v2o's history format, which v3o reads too (v3o goal D21).
     if data is None or data.history_generation != "v2o":
         raise ValueError("v2o comparison requires separately prepared v2o history")
     return data
 
 
-def _v5_data(data: ReviewData | None) -> ReviewData:
-    if data is None or data.history_generation != "v5o":
-        raise ValueError("v5o comparison requires separately prepared v5o-a history")
-    return data
-
-
-def _history_policy_context(
-    context: RuntimeInputContext | None, include_deleted: bool,
-) -> RuntimeInputContext | None:
-    if isinstance(context, V5oInputContext) and not include_deleted:
-        return context.without_deleted_history()
-    return context
-
-
-def _v5_history_rows(data: ReviewData, include_deleted: bool) -> ComparisonReviewRows:
+def _policy_history_rows(data: ReviewData, include_deleted: bool) -> ComparisonReviewRows:
+    """The history's rows under the variant's deleted-card policy."""
     if include_deleted or all(int(row["card_id"]) in data.cards for row in data.rows):
         return data.rows
     return [row for row in data.rows if int(row["card_id"]) in data.cards]
@@ -940,7 +909,7 @@ def _common_review_ids(
 ) -> frozenset[int] | None:
     """Score a common cohort while replaying each generation's full history.
 
-    Generations with their own exact-clock history contracts (v5o, v2o) score only
+    Generations with their own exact-clock history contracts (v2o, v3o) score only
     some reviews, so every variant is scored on the reviews all of them score.
     """
     if not any(model_generation_uses_exact_timestamps(v.model_generation) for v in variants):
@@ -957,21 +926,15 @@ def _variant_scoreable_review_ids(
 ) -> set[int]:
     """Interday reviews that can carry this generation's prediction."""
 
-    if generation == "v2o":
-        # v2o predicts only rows after a card's last learn start (snapshot rule).
+    if model_generation_uses_raw_collection(generation):
+        # v2o and v3o predict only rows after a card's last learn start
+        # (snapshot rule).
         return {
             int(row["review_id"])
             for row, flag in zip(rows, v2o_snapshot_query_flags(rows), strict=True)
             if flag and float(row["elapsed_days"]) > 0
         }
-    ids: set[int] = set()
-    seen: set[int] = set()
-    for row in rows:
-        card_id = int(row["card_id"])
-        if float(row["elapsed_days"]) > 0 and (generation != "v5o" or card_id in seen):
-            ids.add(int(row["review_id"]))
-        seen.add(card_id)
-    return ids
+    return {int(row["review_id"]) for row in rows if float(row["elapsed_days"]) > 0}
 
 
 def _baseline_first(
@@ -1003,24 +966,15 @@ def _expected_checkpoint_bytes(
     rows: Sequence[Mapping[str, Any]],
 ) -> int | None:
     capabilities = model_generation_capabilities(getattr(runtime, "model_version", None))
-    if capabilities.retained_catalog:
-        # API 76 exposes the facade method for every model, but its native
-        # implementation does not cover v5o. Measure the disposable v5o
-        # checkpoint rather than treating method presence as a capability.
-        USER_FILES_ROOT.mkdir(parents=True, exist_ok=True)
-        with TemporaryDirectory(prefix="v5-state-size-", dir=USER_FILES_ROOT) as root:
-            path = Path(root) / "state.bin"
-            runtime.save_checkpoint(path)
-            return path.stat().st_size
     expected_checkpoint_size = getattr(runtime, "expected_checkpoint_size", None)
     if not callable(expected_checkpoint_size):
         return None
     if capabilities.raw_collection:
         # RWKV-SRS's estimate with the entity counts of the built state: 0.1%
         # to 0.3% below the written file in every measured case, and nothing
-        # is written (v2o goal D32). Counts taken from the rows are too high,
-        # because a reviewed card that v2o cannot predict has no state (2% to
-        # 3% above the file).
+        # is written (v2o goal D32; v3o's since native API 87, v3o goal D30).
+        # Counts taken from the rows are too high, because a reviewed card that
+        # v2o cannot predict has no state (2% to 3% above the file).
         counts = _state_entity_counts(runtime)
         return None if counts is None else int(expected_checkpoint_size(**counts))
     counts = rust_checkpoint_identity_counts(rows)

@@ -5,7 +5,6 @@ from dataclasses import dataclass
 
 from .addon_config import (
     ACTIVE_REVIEW_PROTOTYPE_CONFIG_KEY,
-    ADAPTIVE_DESIRED_RETENTION_CONFIG_KEY,
     CALCULATE_FORGETTING_CURVES_CONFIG_KEY,
     CARD_INFO_FORGETTING_CURVE_GRAPH_CONFIG_KEY,
     CARD_INFO_FORGETTING_CURVE_GRAPH_LOWER_BOUND_CONFIG_KEY,
@@ -36,7 +35,11 @@ from .addon_config import (
 )
 from .constants import CHECKPOINT_SAVE_INTERVAL, PREDICT_BATCH_SIZE
 from .live_review_engine import DEFAULT_QUIET_REFRESH_ATTEMPTS
-from .model_generation import MODEL_GENERATIONS
+from .model_generation import (
+    MODEL_GENERATIONS,
+    model_generation_label,
+    model_generation_uses_raw_collection,
+)
 from .review_load_policy import DEFAULT_MINIMUM_RETENTION_STEP
 from .review_type_normalization import (
     FILTERED_REVIEW_NORMALIZATION_CUTOFF_CONFIG_KEY,
@@ -65,8 +68,9 @@ class ConfigOption:
     requires_gpu: bool = False
     requires_curves: bool = False
     requires_v1_generation: bool = False
-    v5_unavailable_reason: str = ""
-    v2o_unavailable_reason: str = ""
+    # For the generations whose inputs RWKV-SRS derives from the raw collection
+    # (v2o and v3o); "{label}" stands for the selected generation's label.
+    raw_collection_unavailable_reason: str = ""
     group: str = ""
     subsection: str = ""
     inverted: bool = False
@@ -79,6 +83,19 @@ class ConfigOption:
     comparison: str | None = None
     profile_scoped: bool = False
     checkpoint_rebuild_required: bool = False
+
+    def unavailable_reasons(self) -> dict[str, str]:
+        """Why this setting does not apply, by the generation it does not apply to."""
+
+        reasons: dict[str, str] = {}
+        for generation in MODEL_GENERATIONS:
+            if self.raw_collection_unavailable_reason and model_generation_uses_raw_collection(
+                generation
+            ):
+                reasons[generation] = self.raw_collection_unavailable_reason.format(
+                    label=model_generation_label(generation)
+                )
+        return reasons
 
 
 CONFIG_OPTIONS = (
@@ -113,12 +130,24 @@ CONFIG_OPTIONS = (
     ),
     ConfigOption(
         "General",
+        ("gpu_details",),
+        "GPU Details",
+        "action",
+        "Shows your graphics card, its driver, whether RWKV can use it, and whether the "
+        "latest predictions ran on it, with which arithmetic. Copy it into a problem "
+        "report. It changes nothing and works during a Live Session.",
+        group="Performance",
+        subsection="State Building and Predictions",
+        comparison="gpu-details",
+    ),
+    ConfigOption(
+        "General",
         (CALCULATE_FORGETTING_CURVES_CONFIG_KEY,),
         "Calculate Forgetting Curves",
         "bool",
         "Builds the additional state required by RWKV Forgetting Curve features. Turning "
         "it off can speed up state building, but disables Forgetting Curve evaluation "
-        "and filtered decks, curve details in Card Info, Adaptive Desired Retention, and "
+        "and filtered decks, curve details in Card Info, and "
         "curve-based rescheduling. Immediate predictions and Live Sessions still work. "
         "If you turn it on again, rebuild the checkpoint.",
         group="Performance",
@@ -131,8 +160,11 @@ CONFIG_OPTIONS = (
         "Cards Checked Between Reviews",
         "int",
         "After each Live Session answer, RWKV updates predictions for up to this many "
-        "cards before choosing the next card. Higher values consider more cards but can "
-        "delay the next card. Auto uses Setup's sizing test with your selected Prediction "
+        "cards before choosing the next card. It never chooses a card on an older "
+        "prediction: it updates such a card first, with the cards that would follow it, "
+        "and chooses again, so after some answers it updates more cards than this. "
+        "Higher values consider more cards but can delay the next card. Auto uses "
+        "Setup's sizing test with your selected Prediction "
         "Mode and current checkpoint, checking each size three times to find the largest "
         "tested count that stays within 100 ms. Apply or OK saves the result.",
         minimum=1,
@@ -245,11 +277,13 @@ CONFIG_OPTIONS = (
         "RWKV Generation",
         "choice",
         "A model generation is a version of RWKV's architecture and review-history "
-        "inputs. v2o and v5o support RWKV Immediate; choose v1 to use RWKV Forgetting Curve "
-        "features. v2o reads Anki's raw review log and card list and derives its own inputs; "
-        "it cannot predict a card until it has a learning review. Each generation has its "
-        "own checkpoint; compatible saved state is reused when you switch back. Compare "
-        "Generations tests each generation's default model.",
+        "inputs. v2o and v3o support RWKV Immediate; choose v1 to use RWKV Forgetting "
+        "Curve features. v2o and v3o read Anki's raw review log and card list and derive "
+        "their own inputs; they cannot predict a card until it has a learning review. v3o "
+        "also groups the cards you made in one sitting, so deleting cards or importing "
+        "older ones can ask for a rebuild. Each generation has its own checkpoint; "
+        "compatible saved state is reused when you switch back. Compare Generations tests "
+        "each generation's default model.",
         group="RWKV State Settings",
         comparison="generations",
         checkpoint_rebuild_required=True,
@@ -271,10 +305,10 @@ CONFIG_OPTIONS = (
         "Use FP16 for Card/Note State",
         "bool",
         "Enabled by default for new configurations. Stores card and note state at "
-        "half precision (FP16), halving those tensors' "
-        "storage, not total memory or checkpoint size. Processing and shared state "
-        "remain FP32; GPU prediction math is selected in General > Prediction Mode. FP16 uses less "
-        "memory but rounding can change predictions and "
+        "half precision (FP16), which makes checkpoints about half the size and uses "
+        "less RAM. Processing and shared state "
+        "remain FP32; GPU prediction math is selected in General > Prediction Mode. "
+        "Rounding can change predictions and "
         "accuracy; speed depends on your hardware and collection. Off uses FP32 "
         "to avoid this quantization. Changing either way requires "
         "rebuilding the checkpoint. Compare both using this Settings draft without "
@@ -374,7 +408,9 @@ CONFIG_OPTIONS = (
         "int",
         "Controls how many other reviews must be completed after a Live Session answer "
         "before the same card can be selected again. Default: 2. Set 0 to allow an "
-        "immediate repeat; this is not recommended with the current version of RWKV.",
+        "immediate repeat; this is not recommended with v1, which can misjudge a card "
+        "you have just answered. If cards reviewed today come back too often, lower "
+        "Same-day DR in the Live Session window.",
         minimum=0,
         group="Live Session Settings",
     ),
@@ -385,7 +421,7 @@ CONFIG_OPTIONS = (
         "bool",
         "Live Session schedules cards through an Anki filtered deck, so cards reviewed "
         "early are saved as Filtered even when they behave like Review, Learning, or "
-        "Relearning steps. RWKV-P was trained mostly on those more specific review "
+        "Relearning steps. v1 was trained mostly on those more specific review "
         "types, so the generic Filtered label can reduce prediction accuracy. This "
         "setting infers the intended type before sending a review to RWKV; it never "
         "edits Anki's history. Recommended: keep this enabled. Because Anki does not "
@@ -394,9 +430,9 @@ CONFIG_OPTIONS = (
         group="Live Session Settings",
         profile_scoped=True,
         checkpoint_rebuild_required=True,
-        v2o_unavailable_reason=(
-            "RWKV v2o reads Anki's raw review log and classifies filtered and cram "
-            "reviews itself, so this interpretation does not apply to v2o."
+        raw_collection_unavailable_reason=(
+            "RWKV {label} reads Anki's raw review log and classifies filtered and cram "
+            "reviews itself, so this interpretation does not apply to {label}."
         ),
     ),
     ConfigOption(
@@ -431,7 +467,7 @@ CONFIG_OPTIONS = (
         "Shows the Behavior Lab simulator in the RWKV menus in Anki's main window and "
         "Browse window. It can compare how hypothetical review sequences affect a card "
         "and related cards. Behavior Lab currently supports RWKV v1 only; its simulated "
-        "inputs and results still need to be adapted for v2o and v5o.",
+        "inputs and results still need to be adapted for v2o and v3o.",
         requires_v1_generation=True,
         group="Functionality",
     ),
@@ -447,18 +483,6 @@ CONFIG_OPTIONS = (
         "by itself.",
         group="Functionality",
         parent_key_path=(CARD_INFO_RETRIEVABILITY_CONFIG_KEY,),
-    ),
-    ConfigOption(
-        "Experimental",
-        (ADAPTIVE_DESIRED_RETENTION_CONFIG_KEY,),
-        "Enable Adaptive Desired Retention",
-        "bool",
-        "Adds Adaptive Desired Retention controls to Live Session and filtered-deck "
-        "dialogs. It varies desired retention using RWKV stability and FSRS difficulty, "
-        "but RWKV4Anki does not calculate suitable parameters for you. This differs from "
-        "RWKV's training conditions, so RWKV Immediate may behave differently than expected.",
-        requires_curves=True,
-        group="Functionality",
     ),
     ConfigOption(
         "Experimental",

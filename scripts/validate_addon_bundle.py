@@ -57,7 +57,9 @@ REQUIRED_UI_ASSET_SENTINELS = {
 }
 NATIVE_SUFFIXES = (".abi3.so", ".so", ".pyd", ".dll", ".dylib")
 # Generation model directories under vendor/rwkv_srs/pretrained/.
-MODEL_GENERATION_DIRECTORIES = ("v1", "v2o", "v5")
+MODEL_GENERATION_DIRECTORIES = ("v1", "v2o", "v3o")
+# v5o was removed from the add-on (2026-12-10): none of its weights may ship.
+REMOVED_V5O_MODEL_NAMES = ("v5o-a.safetensors", "rwkv-p-v5o.safetensors")
 # The current v2o's two weight sets. Any other file under pretrained/v2o/ (for
 # example the retired earlier v2o's weights) is rejected.
 V2O_MODEL_SHA256 = {
@@ -68,6 +70,34 @@ V2O_MODEL_SHA256 = {
         "95d22635a56b54fefabccba418a08040c96ac982b6bc7bbaee1be606c2ac5711"
     ),
 }
+# v3o's weight set (RWKV-SRS rwkv-p-v3o). Any other file under pretrained/v3o/
+# is rejected, the replaced v3o-acd-w1 too (v3o goal D28): a retrained set needs
+# a model ID of its own (D15).
+V3O_MODEL_SHA256 = {
+    "v3o-acd-sym-w1-9900.safetensors": (
+        "e7a1e11cfe7ad21320d9e58832fa2a7a15799ae2a8201e86b29b15d262ffe069"
+    ),
+}
+# v3o's first weights. RWKV-SRS refuses them since its commit 6fe9dbc.
+REPLACED_V3O_MODEL_NAMES = ("v3o-acd-w1.safetensors",)
+# Generation directories whose every file must be one of the generation's pinned
+# artifacts.
+PINNED_MODEL_GENERATIONS = ("v2o", "v3o")
+
+
+def pinned_model_sha256(generation: str) -> dict[str, str] | None:
+    """The pinned artifacts of ``generation`` by file name, or None if unpinned."""
+    return {"v2o": V2O_MODEL_SHA256, "v3o": V3O_MODEL_SHA256}.get(generation)
+
+
+def pinned_model_generation(sha256: str) -> str | None:
+    """The generation whose pinned weights have this SHA-256, whatever their name."""
+    for generation in PINNED_MODEL_GENERATIONS:
+        if sha256 in (pinned_model_sha256(generation) or {}).values():
+            return generation
+    return None
+
+
 SHA256_LENGTH = 64
 COMMIT_LENGTH = 40
 SUPPORTED_TARGETS = {
@@ -80,7 +110,7 @@ SUPPORTED_TARGETS = {
 }
 ADDON_PACKAGE = "RWKV4Anki"
 MIN_ANKI_POINT_VERSION = 260500
-TESTED_ANKI_POINT_VERSION = 260500
+TESTED_ANKI_POINT_VERSION = 260904
 HUMAN_VERSION_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.+-]*")
 MODEL_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.+-]*")
 
@@ -241,14 +271,19 @@ def validate_stage(
         )
         if not safetensors_files:
             errors.append(
-                "missing RWKV-SRS safetensors models under "
-                "vendor/rwkv_srs/pretrained/v1/, pretrained/v2o/ or pretrained/v5/"
+                "missing RWKV-SRS safetensors models under vendor/rwkv_srs/pretrained/v1/, "
+                "pretrained/v2o/ or pretrained/v3o/"
             )
         for model in safetensors_files:
             relative_model = model.relative_to(model_dir)
-            if model.name == "rwkv-p-v5o.safetensors":
+            if model.name in REMOVED_V5O_MODEL_NAMES:
                 errors.append(
-                    "retired original v5o model found; bundle v5o-a.safetensors instead: "
+                    "v5o was removed from RWKV4Anki; do not bundle its model: "
+                    f"vendor/rwkv_srs/pretrained/{relative_model.as_posix()}"
+                )
+            if model.name in REPLACED_V3O_MODEL_NAMES:
+                errors.append(
+                    "v3o's replaced model must not be bundled: "
                     f"vendor/rwkv_srs/pretrained/{relative_model.as_posix()}"
                 )
             if (
@@ -259,11 +294,21 @@ def validate_stage(
                     "RWKV-SRS model is outside a generation directory: "
                     f"vendor/rwkv_srs/pretrained/{relative_model.as_posix()}"
                 )
-            elif relative_model.parts[0] == "v2o":
-                expected = V2O_MODEL_SHA256.get(model.name)
+            elif relative_model.parts[0] in PINNED_MODEL_GENERATIONS:
+                generation = relative_model.parts[0]
+                expected = pinned_model_sha256(generation).get(model.name)
                 if expected is None or _sha256(model) != expected:
                     errors.append(
-                        "v2o model is not a pinned current v2o artifact: "
+                        f"{generation} model is not a pinned current {generation} artifact: "
+                        f"vendor/rwkv_srs/pretrained/{relative_model.as_posix()}"
+                    )
+            else:
+                # v1's own files are not pinned here, so say when one of them is
+                # another generation's: Settings would offer it as a v1 model.
+                owner = pinned_model_generation(_sha256(model))
+                if owner is not None:
+                    errors.append(
+                        f"{owner}'s weights are staged as a {relative_model.parts[0]} model: "
                         f"vendor/rwkv_srs/pretrained/{relative_model.as_posix()}"
                     )
         errors.extend(_validate_configured_generation_models(stage, model_dir))
@@ -316,11 +361,12 @@ def _validate_configured_generation_models(stage: Path, model_dir: Path) -> list
                 "missing selectable RWKV model generation: "
                 f"vendor/rwkv_srs/pretrained/{generation}/"
             )
-        elif generation == "v2o":
-            # Both v2o weight sets ship (v2o goal D1): Settings offers both.
+        elif generation in PINNED_MODEL_GENERATIONS:
+            # Every pinned weight set ships (v2o goal D1): Settings offers them all.
             errors.extend(
-                f"missing v2o weight set: vendor/rwkv_srs/pretrained/v2o/{name}"
-                for name in V2O_MODEL_SHA256
+                f"missing {generation} weight set: "
+                f"vendor/rwkv_srs/pretrained/{generation}/{name}"
+                for name in pinned_model_sha256(generation)
                 if not (generation_dir / name).is_file()
             )
 
@@ -350,8 +396,8 @@ def _configured_generation_directory(value: object) -> str | None:
         return "v1"
     if normalized in {"v2", "v2o"}:
         return "v2o"
-    if normalized in {"v5", "v5o"}:
-        return "v5"
+    if normalized in {"v3", "v3o"}:
+        return "v3o"
     return None
 
 

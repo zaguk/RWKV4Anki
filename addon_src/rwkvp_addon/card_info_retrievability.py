@@ -7,8 +7,7 @@ from typing import Any
 
 from .model_generation import (
     model_generation_supports_curves,
-    model_generation_uses_v2o,
-    model_generation_uses_v5o,
+    model_generation_uses_raw_collection,
 )
 from .review_rows import (
     SECONDS_PER_DAY,
@@ -18,9 +17,8 @@ from .review_rows import (
     prediction_row_for_card,
     rwkv_processable_revlog_where_sql,
 )
-from .timestamp_context import rollover_phase_ms_from_next_day_at, timestamp_ms_from_seconds
+from .timestamp_context import timestamp_ms_from_seconds
 from .v2o_inputs import v2o_query_row
-from .v5o_review_rows import V5oInputContext
 
 
 @dataclass(frozen=True)
@@ -88,7 +86,7 @@ def rwkv_card_info_retrievability(
     ):
         # A Browser load is never updated by later reviews. Every generation
         # would answer from the state of before the change: v1 with the new
-        # elapsed time, v2o and v5o with the old one (v2o goal D32).
+        # elapsed time, v2o and v3o with the old one (v2o goal D32).
         return CardInfoRetrievabilityValues(
             immediate=None, forgetting_curve=None, out_of_date=True
         )
@@ -191,25 +189,12 @@ def prediction_row_for_card_from_collection(
         next_day_at=next_day_at,
         day_offset_origin=day_offset_origin,
     )
-    if model_generation_uses_v2o(model_generation):
-        # The lease's manager answers NaN (a dash) for a card v2o cannot predict.
+    if model_generation_uses_raw_collection(model_generation):
+        # The lease's manager answers NaN (a dash) for a card v2o or v3o cannot
+        # predict.
         if last_review is None:
             return None
         return v2o_query_row(card.card_id, timestamp_ms_from_seconds(target_timestamp_seconds))
-    if model_generation_uses_v5o(model_generation):
-        if last_review is None:
-            return None
-        return V5oInputContext(
-            rollover_phase_ms=rollover_phase_ms_from_next_day_at(next_day_at),
-            cards={card.card_id: card},
-        ).prediction_row_for_card(
-            card,
-            last_review,
-            # F2: exact milliseconds, never a float multiply (AGENTS clock rule).
-            target_timestamp_ms=timestamp_ms_from_seconds(target_timestamp_seconds),
-            next_day_at=next_day_at,
-            day_offset_origin=day_offset_origin,
-        )
     return prediction_row_for_card(
         card,
         last_review,
@@ -305,7 +290,6 @@ def _card_info_from_collection(col, card_id: int) -> CardInfo | None:
         note_id=int(row[1]) if row[1] is not None else None,
         deck_id=deck_id,
         preset_id=_preset_id_for_deck(col, deck_id),
-        card_creation_ms=int(row[0]),
     )
 
 

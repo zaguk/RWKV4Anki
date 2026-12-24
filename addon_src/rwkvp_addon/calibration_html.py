@@ -9,7 +9,7 @@ from .modal_html import (
     ModalDisclosure,
     ModalField,
 )
-from .model_generation import model_generation_choice_label, model_generation_label
+from .model_generation import model_generation_label
 from .report_payload import chart_markup
 from .rwkv_modes import RetrievabilityMode, mode_spec
 from .svelte_ui import render_svelte_document
@@ -112,7 +112,7 @@ def render_calibration_dialog_html(
             options=(
                 FieldOption("", "FSRS"),
                 *(
-                    FieldOption(value, f"RWKV {model_generation_choice_label(value)}")
+                    FieldOption(value, f"RWKV {model_generation_label(value)}")
                     for value in compatible_generations
                 ),
             ),

@@ -8,6 +8,8 @@ from .live_retention_table_html import (
     _row_class,
     live_retention_delta_class,
     live_retention_improvement,
+    log_loss_improvement_help,
+    retention_improvement_help,
 )
 from .live_review_stats import (
     LiveAucSummary,
@@ -17,7 +19,16 @@ from .live_review_stats import (
     LiveRmseBinsSummary,
     format_live_retention_delta,
     format_live_retention_percent,
+    live_probability,
 )
+
+
+def _left_out_note(count: int, label: str, *, columns: bool = False) -> str:
+    reviews = "1 review" if count == 1 else f"{count} reviews"
+    if columns:
+        return f"{label} columns leave out {reviews} from sessions that {label} scheduled."
+    verb = "was" if count == 1 else "were"
+    return f"{reviews} from sessions that {label} scheduled {verb} not compared."
 
 
 def metric_cells(
@@ -77,29 +88,46 @@ def retention_cells(
 
 def live_retention_table_data(
     summary: LiveRetentionSummary, *, include_fsrs=True, include_rmse_bins=False, rmse_message="",
-    include_auc=False,
+    include_auc=False, comparison_label="FSRS",
 ) -> dict:
+    """Table data; ``comparison_label`` names the model in the comparison columns."""
+    label = comparison_label
+    # Answers from sessions the comparison model scheduled have no comparison
+    # forecast on purpose. Count them apart from forecasts that are missing.
+    left_out = left_out_unscored = 0
+    for record in summary.records:
+        if record.comparison_left_out:
+            left_out += 1
+            left_out_unscored += live_probability(record.predicted_retrievability) is None
     retention_notes = []
     if include_fsrs:
-        retention_notes.append(RETENTION_IMPROVEMENT_HELP)
+        retention_notes.append(
+            RETENTION_IMPROVEMENT_HELP if label == "FSRS" else retention_improvement_help(label)
+        )
         if any(0 < row.fsrs_available_count < row.review_count for row in summary.rows):
             retention_notes.append(
-                "FSRS columns use only reviews with available FSRS predictions; "
+                f"{label} columns use only reviews with available {label} predictions; "
                 "partial buckets show n."
             )
+        if left_out:
+            retention_notes.append(_left_out_note(left_out, label, columns=True))
     metric_notes = [dict(text=(
-        "Lower LogLoss is better. Difference = RWKV − FSRS; negative favors RWKV. "
-        f"{LOG_LOSS_IMPROVEMENT_HELP} Only paired reviews are scored."
+        f"Lower LogLoss is better. Difference = RWKV − {label}; negative favors RWKV. "
+        f"{LOG_LOSS_IMPROVEMENT_HELP if label == 'FSRS' else log_loss_improvement_help(label)} "
+        "Only paired reviews are scored."
     ))]
     total = next(
         (row.log_loss for row in summary.rows if row.label == "Total + Same Day"),
         LiveLogLossSummary(),
     )
+    if left_out:
+        metric_notes.append(dict(role="status", text=_left_out_note(left_out, label)))
     for count, model in (
-        (total.missing_rwkv_count, "RWKV"), (total.missing_fsrs_count, "FSRS"),
-        (total.missing_both_count, "RWKV and FSRS"),
+        (total.missing_rwkv_count, "RWKV"),
+        (total.missing_fsrs_count - (left_out - left_out_unscored), label),
+        (total.missing_both_count - left_out_unscored, f"RWKV and {label}"),
     ):
-        if count:
+        if count > 0:
             subject = "1 review was" if count == 1 else f"{count} reviews were"
             metric_notes.append(dict(role="status", text=(
                 f"{subject} not considered due to missing or invalid {model} predictions."
@@ -129,14 +157,21 @@ def live_retention_table_data(
             rmse_notes.append(dict(role="status", text=rmse_message))
     return dict(
         includeFsrs=include_fsrs, includeRmse=include_rmse_bins, includeAuc=include_auc,
+        comparisonLabel=label,
         aucHelp=(
-            "Higher AUC is better. Difference = RWKV − FSRS; positive favors RWKV. "
-            "Improvement = RWKV AUC / FSRS AUC × 100; above 100% favors RWKV. "
+            f"Higher AUC is better. Difference = RWKV − {label}; positive favors RWKV. "
+            f"Improvement = RWKV AUC / {label} AUC × 100; above 100% favors RWKV. "
             "AUC uses Evaluation's original-probability ranking, equal review weights and "
             "half credit for ties, rounded to six decimals. Like Live LogLoss, it scores "
-            "paired recorded forecasts, including same-day reviews; no historical bins "
-            "or model replay are needed. AUC is N/A without both successes and lapses. "
-            "Improvement is N/A when FSRS AUC is zero or either score is unavailable."
+            + (
+                "paired recorded forecasts, including same-day reviews; no historical bins "
+                "or model replay are needed. "
+                if label == "FSRS" else
+                f"paired forecasts, including same-day reviews: RWKV's recorded ones and "
+                f"{label}'s for the same answers. "
+            )
+            + "AUC is N/A without both successes and lapses. "
+            f"Improvement is N/A when {label} AUC is zero or either score is unavailable."
         ) if include_auc else "",
         retentionNotes=retention_notes, metricNotes=metric_notes, rmseNotes=rmse_notes,
         rows=[dict(

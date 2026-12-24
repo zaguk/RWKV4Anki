@@ -10,7 +10,11 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
-from .model_generation import MODEL_GENERATIONS
+from .model_generation import (
+    MODEL_GENERATIONS,
+    model_generation_label,
+    model_generation_uses_raw_collection,
+)
 from .precision_comparison import (
     StatePrecisionComparisonPlan,
     _check_checkpoint_space,
@@ -29,7 +33,6 @@ from .rwkv_processing import (
 from .rwkv_runtime_resources import release_runtime_resources
 from .v2o_inputs import V2oInputContext
 from .v2o_runtime import rebuild_v2o_collection
-from .v5o_review_rows import V5oInputContext
 from .vendor_bootstrap import require_rwkv_srs
 
 
@@ -113,14 +116,20 @@ def run_gpu_math_comparison(
 
     Each mode predicts the frozen queries once in cancellable chunks; no speed
     measurements or CPU fallback are allowed. Kernel fallback to
-    FP32 invalidates the FP16 comparison instead of producing a misleading label.
+    FP32 invalidates the FP16 comparison instead of producing a misleading label,
+    whether RWKV-SRS chose it at initialization or while predicting: from native
+    API 84 it checks FP16 results while it runs and answers with FP32 arithmetic
+    from the first failed check on.
     """
     if plan.model_generation not in MODEL_GENERATIONS or plan.predict_many_mode != "gpu":
         raise ValueError("GPU math comparison requires a supported generation and GPU prediction.")
-    if plan.model_generation == "v5o" and not isinstance(plan.input_context, V5oInputContext):
-        raise ValueError("v5o GPU math comparison requires retained-history input context.")
-    if plan.model_generation == "v2o" and not isinstance(plan.input_context, V2oInputContext):
-        raise ValueError("v2o GPU math comparison requires raw-collection input context.")
+    if model_generation_uses_raw_collection(plan.model_generation) and not isinstance(
+        plan.input_context, V2oInputContext
+    ):
+        raise ValueError(
+            f"{model_generation_label(plan.model_generation)} GPU math comparison requires "
+            "raw-collection input context."
+        )
     if not plan.rows or not plan.query_rows:
         raise ValueError(
             "GPU math comparison requires reviews and state-backed cards."
@@ -145,12 +154,6 @@ def run_gpu_math_comparison(
                 raise RuntimeError(
                     "GPU state building is unavailable; comparison was not run on CPU."
                 )
-            if isinstance(plan.input_context, V5oInputContext):
-                runtime.rebuild_retained_history(
-                    [], cards=plan.input_context.catalog_rows(),
-                    rollover_phase_ms=plan.input_context.rollover_phase_ms,
-                    mode=plan.process_many_mode,
-                )
             if isinstance(plan.input_context, V2oInputContext):
                 # v2o builds by whole-snapshot replay (v2o goal D18), one native call.
                 rebuild_v2o_collection(
@@ -162,13 +165,7 @@ def run_gpu_math_comparison(
                 _process_rows(runtime, plan, progress)
             runtime.release_gpu()
             progress.check_cancelled()
-            canonical_bytes = (
-                sum(runtime.state_storage_info()["payload_bytes"])
-                if isinstance(plan.input_context, V5oInputContext) else 0
-            )
-            _check_checkpoint_space(
-                runtime, plan.rows, checkpoint, canonical_bytes=canonical_bytes,
-            )
+            _check_checkpoint_space(runtime, plan.rows, checkpoint)
             runtime.save_checkpoint(checkpoint)
         finally:
             if runtime is not None:
@@ -177,12 +174,7 @@ def run_gpu_math_comparison(
         measurements = []
         predictions = []
         scope_cards = plan.query_rows
-        if isinstance(plan.input_context, V5oInputContext):
-            queried_ids = {int(row["card_id"]) for row in plan.query_rows}
-            scope_cards = tuple(
-                row for row in plan.input_context.catalog_rows() if row["card_id"] in queried_ids
-            )
-        elif isinstance(plan.input_context, V2oInputContext):
+        if isinstance(plan.input_context, V2oInputContext):
             # v2o selective loads take card IDs only.
             scope_cards = tuple({"card_id": int(row["card_id"])} for row in plan.query_rows)
         for math_mode in ("fp32", "fp16"):
@@ -206,16 +198,9 @@ def run_gpu_math_comparison(
                         "RWKV did not honor the requested storage/math configuration."
                     )
                 profile = runtime.initialize_gpu("predict")
-                if profile.get("prediction_math") != math_mode:
-                    reason = (
-                        profile.get("prediction_math_fallback_reason")
-                        or "requested kernel unavailable"
-                    )
-                    raise RuntimeError(
-                        f"{math_mode.upper()} GPU math unavailable: {reason}. "
-                        "Comparison stopped; fallback was not compared as FP16."
-                    )
+                _require_math(profile, math_mode)
                 measurement, values = _predict(runtime, plan, progress, math_mode, profile)
+                _require_math(runtime.gpu_profile("predict"), math_mode)
                 measurements.append(measurement)
                 predictions.append(values)
             finally:
@@ -232,6 +217,18 @@ def run_gpu_math_comparison(
             differences,
             plan.predict_batch_size,
             plan.model_generation,
+        )
+
+
+def _require_math(profile, math_mode: str) -> None:
+    if (profile or {}).get("prediction_math") != math_mode:
+        reason = (
+            (profile or {}).get("prediction_math_fallback_reason")
+            or "requested kernel unavailable"
+        )
+        raise RuntimeError(
+            f"{math_mode.upper()} GPU math unavailable: {reason}. "
+            "Comparison stopped; fallback was not compared as FP16."
         )
 
 

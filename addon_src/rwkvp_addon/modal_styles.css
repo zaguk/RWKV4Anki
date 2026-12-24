@@ -885,9 +885,23 @@ html.rwkv-history-scroll-restore-pending .rwkv-modal-shell.rwkv-history {
     padding: 0 0 12px;
 }
 
+/* Scheduling and Compare with side by side: labels on one line, selects on
+   the next. A window too narrow for both puts Compare with below. */
 .rwkv-history-scheduling {
-    max-width: 28rem;
+    align-items: end;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px 14px;
     margin-bottom: 1rem;
+    max-width: 36rem;
+}
+
+.rwkv-history-scheduling > .rwkv-field {
+    flex: 1 1 13rem;
+}
+
+.rwkv-history-scheduling .rwkv-field__label {
+    white-space: nowrap;
 }
 
 .rwkv-history-period-option {
@@ -1364,7 +1378,7 @@ html.rwkv-history-scroll-restore-pending .rwkv-modal-shell.rwkv-history {
     align-items: end;
     display: grid;
     gap: 12px;
-    grid-template-columns: minmax(150px, .55fr) minmax(280px, 1.45fr) auto;
+    grid-template-columns: minmax(150px, .55fr) minmax(240px, 1.45fr) auto auto;
 }
 
 .rwkv-study-source-deck {
@@ -1499,11 +1513,24 @@ html.rwkv-history-scroll-restore-pending .rwkv-modal-shell.rwkv-history {
     align-self: end;
 }
 
+/* Centres the ☀ checkbox on the search box beside it. */
+.rwkv-study-search-today {
+    align-items: center;
+    align-self: end;
+    display: flex;
+    min-height: 34px;
+}
+
 .rwkv-study-search-result:not(:empty) {
     margin-top: 10px;
 }
 
+/* The Reviews/Cards switch, then the ∞ checkbox, which wraps below it when narrow. */
 .rwkv-study-limit-unit {
+    align-items: center;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0 28px;
     margin-top: 8px;
 }
 
@@ -1754,40 +1781,6 @@ html.rwkv-history-scroll-restore-pending .rwkv-modal-shell.rwkv-history {
 .rwkv-retention-override-pair > .rwkv-percent-control {
     flex: 0 0 82px;
     width: 82px;
-}
-
-.rwkv-adaptive-retention {
-    border-top: 1px solid var(--rwkv-border);
-    margin-top: 12px;
-    padding-top: 12px;
-}
-
-.rwkv-adaptive-retention > summary {
-    color: var(--rwkv-fg);
-    cursor: pointer;
-    font-weight: 650;
-}
-
-.rwkv-adaptive-retention > summary span {
-    color: var(--rwkv-subtle);
-    font-size: 11px;
-    font-weight: 500;
-    margin-left: 5px;
-}
-
-.rwkv-adaptive-retention__body {
-    padding-top: 10px;
-}
-
-.rwkv-adaptive-retention__body > .rwkv-field {
-    margin-top: 10px;
-}
-
-.rwkv-adaptive-retention__parameters {
-    display: grid;
-    gap: 12px;
-    grid-template-columns: repeat(3, minmax(120px, 1fr));
-    margin: 8px 0 0 26px;
 }
 
 /* Layer 3 continuation: canonical fields and selection controls. */
@@ -2356,6 +2349,39 @@ textarea.rwkv-field__control {
     z-index: 120;
 }
 
+/* A message that is longer than its window scrolls between its title and its
+ * buttons, which stay in view and cover what passes behind them. The scroll
+ * padding keeps Page Down from skipping the lines there.
+ */
+.rwkv-message-overlay .rwkv-overlay-panel {
+    --rwkv-message-edge: 20px;
+    padding-bottom: 0;
+    padding-top: 0;
+    scroll-padding: 60px 0 80px;
+}
+
+.rwkv-message-overlay .rwkv-overlay-title,
+.rwkv-message-overlay .rwkv-overlay-actions {
+    background: var(--rwkv-canvas);
+    margin: 0 calc(-1 * var(--rwkv-message-edge));
+    position: sticky;
+    z-index: 1;
+}
+
+.rwkv-message-overlay .rwkv-overlay-title {
+    padding: var(--rwkv-message-edge) var(--rwkv-message-edge) 8px;
+    top: 0;
+}
+
+.rwkv-message-overlay .rwkv-overlay-actions {
+    bottom: 0;
+    padding: 18px var(--rwkv-message-edge) var(--rwkv-message-edge);
+}
+
+.rwkv-message-overlay .rwkv-alert-details {
+    margin-bottom: 0;
+}
+
 .rwkv-prompt-overlay {
     z-index: 130;
 }
@@ -2384,6 +2410,7 @@ textarea.rwkv-field__control {
 .rwkv-message-text {
     color: var(--rwkv-fg);
     line-height: 1.5;
+    overflow-wrap: break-word;
     white-space: pre-wrap;
 }
 
@@ -2682,6 +2709,16 @@ button.rwkv-table-sort-button:focus-visible {
 
 .rwkv-speed-test .curve-comparison small {
     opacity: .82;
+}
+
+/* A label and its value per row, without column titles. */
+.rwkv-data-table--facts th {
+    text-align: left;
+    width: 32%;
+}
+
+.rwkv-data-table--facts td {
+    overflow-wrap: anywhere;
 }
 
 .rwkv-comparison .comparison-table {
@@ -3030,8 +3067,7 @@ html[data-bs-theme="dark"] .rwkv-modal-shell,
     }
 
     .rwkv-study-source-grid,
-    .rwkv-study-selection-grid,
-    .rwkv-adaptive-retention__parameters {
+    .rwkv-study-selection-grid {
         grid-template-columns: 1fr;
     }
 
@@ -3041,10 +3077,6 @@ html[data-bs-theme="dark"] .rwkv-modal-shell,
 
     .rwkv-study-search-action .rwkv-button {
         width: 100%;
-    }
-
-    .rwkv-adaptive-retention__parameters {
-        margin-left: 0;
     }
 
     .rwkv-dialog-footer__actions .rwkv-button {
@@ -3091,6 +3123,10 @@ html[data-bs-theme="dark"] .rwkv-modal-shell,
     .rwkv-overlay-panel {
         max-height: calc(100vh - 20px);
         padding: 16px;
+    }
+
+    .rwkv-message-overlay .rwkv-overlay-panel {
+        --rwkv-message-edge: 16px;
     }
 }
 

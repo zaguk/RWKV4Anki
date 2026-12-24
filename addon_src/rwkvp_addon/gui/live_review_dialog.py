@@ -4,7 +4,6 @@ from collections.abc import Mapping
 
 from aqt import mw
 
-from ..addon_config import adaptive_desired_retention_enabled, addon_config_for_mw
 from ..anki_api import (
     deck_name,
     deck_retentions_for_subtree,
@@ -14,6 +13,11 @@ from ..anki_api import (
 from ..filtered_deck_sort import FILTERED_DECK_ORDER_OPTIONS, FilteredDeckOrder
 from ..live_review_candidates import live_review_search_for_deck
 from ..runtime import store_for_mw
+from ..same_day_retention import (
+    forget_same_day_retentions,
+    save_same_day_retentions,
+    with_saved_same_day_retentions,
+)
 from ..study_session_controller import (
     StudySessionFormController,
     StudySessionFormSpec,
@@ -46,7 +50,18 @@ LIVE_REVIEW_MINIMUM_CARD_LIMIT_TOOLTIP = (
 LIVE_REVIEW_CARD_LIMIT_TOOLTIP = (
     "Ends the RWKV Live Session after this many different cards are answered. A "
     "card that comes back later in the session does not count again. Undoing a "
-    "card's only answer lowers the count."
+    "card's only answer lowers the count. With ∞ ticked, no new card "
+    "comes after that, but same-day reviews of the session's cards go on."
+)
+# ∞ (U+221E): the user's label (2026-12-21, ∞☀ before that) and hover text (2026-12-10).
+LIVE_REVIEW_FINISH_SAME_DAY_REPEATS_LABEL = "∞"
+LIVE_REVIEW_FINISH_SAME_DAY_REPEATS_NAME = "Continue with same-day reviews after the maximum"
+LIVE_REVIEW_FINISH_SAME_DAY_REPEATS_TOOLTIP = (
+    "Session lasts until there are no same-day reviews available for cards "
+    "reviewed this session."
+)
+LIVE_REVIEW_FINISH_SAME_DAY_REPEATS_UNAVAILABLE_TOOLTIP = (
+    f"{LIVE_REVIEW_FINISH_SAME_DAY_REPEATS_TOOLTIP} Available when the limits count cards."
 )
 LIVE_REVIEW_LIMIT_UNIT_TOOLTIP = (
     "Switch off to count reviews; on to count cards. Reviews counts every answer, "
@@ -71,7 +86,12 @@ class LiveReviewDialog(WebDialogHost):
         self.deck_id = int(deck_id)
         self.settings_key = f"active_review:{self.deck_id}"
         self.source_name = deck_name(mw.col, self.deck_id)
-        self.retentions = tuple(deck_retentions_for_subtree(mw.col, self.deck_id))
+        settings = store_for_mw(mw).settings()
+        # DR from Anki each time; each deck's saved Same-day DR on top.
+        self.retentions = with_saved_same_day_retentions(
+            deck_retentions_for_subtree(mw.col, self.deck_id),
+            settings,
+        )
         self.form_spec = _live_review_form_spec()
         self._study_controller = StudySessionFormController(
             spec=self.form_spec,
@@ -79,11 +99,10 @@ class LiveReviewDialog(WebDialogHost):
             retentions=self.retentions,
             order_options=FILTERED_DECK_ORDER_OPTIONS,
             saved_settings=_saved_deck_settings(
-                store_for_mw(mw).settings(),
+                settings,
                 group_key="active_review_settings",
                 settings_key=self.settings_key,
             ),
-            adaptive_available=adaptive_desired_retention_enabled(addon_config_for_mw(mw)),
             on_submit_requested=self._start_live_review,
             on_check_requested=self._matching_candidate_count,
             on_restore_defaults=self._delete_saved_settings,
@@ -109,7 +128,7 @@ class LiveReviewDialog(WebDialogHost):
             mw.col,
             self.deck_id,
             same_day_only=request.same_day_only,
-            extra_search=request.extra_search,
+            extra_search=request.candidate_filter,
         )
         try:
             validate_search(mw.col, search)
@@ -125,6 +144,7 @@ class LiveReviewDialog(WebDialogHost):
             active_settings = {}
             all_settings["active_review_settings"] = active_settings
         active_settings[self.settings_key] = request.saved_settings(self.form_spec)
+        save_same_day_retentions(all_settings, request.remembered_retentions, self.retentions)
         store.write_settings(all_settings)
 
         from .live_review_bridge import show_active_review_prototype
@@ -136,10 +156,10 @@ class LiveReviewDialog(WebDialogHost):
             review_limit=request.maximum,
             minimum_review_limit=request.minimum,
             limit_unit=request.limit_unit,
+            finish_same_day_repeats=request.finishes_same_day_repeats,
             order_index=request.order_index,
             same_day_only=request.same_day_only,
-            extra_search=request.extra_search,
-            adaptive_retention_settings=request.adaptive_retention_settings,
+            extra_search=request.candidate_filter,
             random_card_percent=request.random_card_percent,
         )
         return True
@@ -159,6 +179,7 @@ class LiveReviewDialog(WebDialogHost):
         active_settings = settings.get("active_review_settings", {})
         if isinstance(active_settings, dict):
             active_settings.pop(self.settings_key, None)
+        forget_same_day_retentions(settings, (item.deck_id for item in self.retentions))
         store.write_settings(settings)
 
     def _show_warning(self, message: str) -> None:
@@ -197,6 +218,13 @@ def _live_review_form_spec() -> StudySessionFormSpec:
         minimum_cards_description=LIVE_REVIEW_MINIMUM_CARD_LIMIT_TOOLTIP,
         maximum_cards_label=LIVE_REVIEW_CARD_LIMIT_LABEL,
         maximum_cards_description=LIVE_REVIEW_CARD_LIMIT_TOOLTIP,
+        finish_same_day_repeats_available=True,
+        finish_same_day_repeats_label=LIVE_REVIEW_FINISH_SAME_DAY_REPEATS_LABEL,
+        finish_same_day_repeats_name=LIVE_REVIEW_FINISH_SAME_DAY_REPEATS_NAME,
+        finish_same_day_repeats_description=LIVE_REVIEW_FINISH_SAME_DAY_REPEATS_TOOLTIP,
+        finish_same_day_repeats_unavailable_description=(
+            LIVE_REVIEW_FINISH_SAME_DAY_REPEATS_UNAVAILABLE_TOOLTIP
+        ),
     )
 
 
